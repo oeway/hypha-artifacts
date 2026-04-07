@@ -1,0 +1,1284 @@
+"""FastAPI HTTP routes for artifact management."""
+
+import json
+import logging
+import mimetypes
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile, File, Body
+from fastapi.responses import JSONResponse, StreamingResponse, Response
+from typing import List as ListType
+
+from hypha_artifacts.artifact import ArtifactController
+from hypha_artifacts.pgvector import PgVectorSearchEngine
+from hypha_artifacts.auth import get_current_user, get_optional_user, generate_token, create_scope, ADMIN_TOKEN
+from hypha_artifacts.models import UserInfo, UserPermission
+
+logger = logging.getLogger("hypha_artifacts.routes")
+
+
+def create_router(controller: ArtifactController, vector_engine: PgVectorSearchEngine = None, *, config: dict = None) -> APIRouter:
+    router = APIRouter()
+
+    # ── Auth endpoints ────────────────────────────────────────────────────
+
+    @router.post("/auth/token")
+    async def create_token(
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Generate a scoped token. Admin can create tokens for any workspace/user.
+
+        Body params:
+          - workspace: target workspace
+          - user_id: target user (admin only)
+          - permission: shorthand permission level ('r', 'rw', 'a')
+          - permissions: dict of workspace → permission
+          - expires_in: seconds (default 3600)
+          - extra_scopes: list of extra scope strings (e.g. ["rooms:lab", "agents:atlas"])
+        """
+        body = await request.json()
+        workspace = body.get("workspace")
+        user_id = body.get("user_id", user_info.id)
+        expires_in = body.get("expires_in", 3600)
+        permissions = body.get("permissions", {})
+        extra_scopes = body.get("extra_scopes", [])
+
+        if "admin" not in user_info.roles:
+            # Non-admin can only create tokens for their own workspace
+            user_id = user_info.id
+            workspace = workspace or user_info.get_workspace()
+            if not user_info.check_permission(workspace, UserPermission.read):
+                raise HTTPException(status_code=403, detail="No permission for this workspace")
+            # Non-admin cannot set extra_scopes — only admin (remix server) can
+            extra_scopes = []
+
+        ws_perms = {}
+        if workspace:
+            perm_str = body.get("permission", "rw" if "admin" in user_info.roles else "rw")
+            ws_perms[workspace] = UserPermission.admin if perm_str == "a" else (
+                UserPermission.read if perm_str == "r" else UserPermission.read_write
+            )
+        for ws, perm in permissions.items():
+            ws_perms[ws] = UserPermission(perm)
+
+        scope = create_scope(
+            workspaces=ws_perms,
+            current_workspace=workspace,
+            extra_scopes=extra_scopes or None,
+        )
+        target_user = UserInfo(
+            id=user_id,
+            is_anonymous=False,
+            roles=["admin"] if "admin" in user_info.roles else [],
+            scope=scope,
+            parent=user_info.id if user_id != user_info.id else None,
+        )
+        token = generate_token(target_user, expires_in=expires_in)
+        return {"token": token, "workspace": workspace, "user_id": user_id, "expires_in": expires_in}
+
+    # ── Workspace artifacts ───────────────────────────────────────────────
+
+    @router.get("/artifacts/{workspace}")
+    async def list_artifacts(
+        workspace: str,
+        parent_id: Optional[str] = None,
+        keywords: Optional[str] = None,
+        filters: Optional[str] = None,
+        offset: int = 0,
+        limit: int = 100,
+        order_by: Optional[str] = None,
+        stage: Optional[str] = None,
+        scope: Optional[str] = None,
+        user_info: Optional[UserInfo] = Depends(get_optional_user),
+    ):
+        """List artifacts in a workspace."""
+        kw_list = keywords.split(",") if keywords else None
+        filters_dict = json.loads(filters) if filters else None
+        try:
+            return await controller.list(
+                user_info, workspace,
+                parent_id=parent_id, keywords=kw_list, filters=filters_dict,
+                offset=offset, limit=limit, order_by=order_by, stage=stage,
+                scope=scope,
+            )
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+    @router.post("/artifacts/{workspace}")
+    async def create_artifact(
+        workspace: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Create a new artifact."""
+        body = await request.json()
+        try:
+            return await controller.create(
+                user_info, workspace,
+                alias=body.get("alias"),
+                parent_id=body.get("parent_id"),
+                manifest=body.get("manifest"),
+                type=body.get("type", "generic"),
+                config=body.get("config"),
+                secrets=body.get("secrets"),
+                version=body.get("version"),
+                stage=body.get("stage", False),
+                overwrite=body.get("overwrite", False),
+            )
+        except FileExistsError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @router.get("/artifacts/{workspace}/{alias}")
+    async def read_artifact(
+        workspace: str,
+        alias: str,
+        version: Optional[str] = None,
+        stage: bool = False,
+        silent: bool = False,
+        user_info: Optional[UserInfo] = Depends(get_optional_user),
+    ):
+        """Read an artifact's metadata."""
+        if not user_info:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        try:
+            return await controller.read(
+                user_info, f"{workspace}/{alias}", workspace,
+                version=version, stage=stage, silent=silent,
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.put("/artifacts/{workspace}/{alias}")
+    async def edit_artifact(
+        workspace: str,
+        alias: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Edit an artifact."""
+        body = await request.json()
+        try:
+            return await controller.edit(
+                user_info, f"{workspace}/{alias}", workspace,
+                manifest=body.get("manifest"),
+                config=body.get("config"),
+                secrets=body.get("secrets"),
+                type=body.get("type"),
+                stage=body.get("stage", False),
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.post("/artifacts/{workspace}/{alias}/commit")
+    async def commit_artifact(
+        workspace: str,
+        alias: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Commit staged changes."""
+        body = await request.json() if await request.body() else {}
+        try:
+            return await controller.commit(
+                user_info, f"{workspace}/{alias}", workspace,
+                version=body.get("version"),
+                comment=body.get("comment"),
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @router.delete("/artifacts/{workspace}/{alias}")
+    async def delete_artifact(
+        workspace: str,
+        alias: str,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Delete an artifact."""
+        try:
+            await controller.delete(user_info, f"{workspace}/{alias}", workspace)
+            return {"status": "ok"}
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.post("/artifacts/{workspace}/{alias}/duplicate")
+    async def duplicate_artifact(
+        workspace: str,
+        alias: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Duplicate an artifact with all files and metadata."""
+        body = await request.json() if await request.body() else {}
+        try:
+            return await controller.duplicate(
+                user_info, f"{workspace}/{alias}", workspace,
+                target_alias=body.get("target_alias"),
+                target_workspace=body.get("target_workspace"),
+                target_parent_id=body.get("target_parent_id"),
+                overwrite=body.get("overwrite", False),
+                stage=body.get("stage", False),
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except (ValueError, FileExistsError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @router.put("/artifacts/{workspace}/{alias}/parent")
+    async def set_parent(
+        workspace: str,
+        alias: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Set or clear the parent of an artifact."""
+        body = await request.json()
+        try:
+            return await controller.set_parent(
+                user_info, f"{workspace}/{alias}", workspace,
+                new_parent_id=body.get("parent_id"),
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @router.post("/artifacts/{workspace}/{alias}/discard")
+    async def discard_changes(
+        workspace: str,
+        alias: str,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Discard staged changes."""
+        try:
+            return await controller.discard_changes(
+                user_info, f"{workspace}/{alias}", workspace,
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @router.get("/artifacts/{workspace}/{alias}/secrets")
+    async def get_secrets(
+        workspace: str,
+        alias: str,
+        keys: Optional[str] = None,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Get artifact secrets (admin/owner only)."""
+        key_list = keys.split(",") if keys else None
+        try:
+            return await controller.get_secret(
+                user_info, f"{workspace}/{alias}", workspace, keys=key_list,
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.put("/artifacts/{workspace}/{alias}/secrets")
+    async def set_secrets(
+        workspace: str,
+        alias: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Set artifact secrets."""
+        body = await request.json()
+        try:
+            return await controller.set_secret(
+                user_info, f"{workspace}/{alias}", workspace, body,
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    # ── File endpoints ────────────────────────────────────────────────────
+
+    _MAX_UPLOAD_SIZE = 200 * 1024 * 1024  # 200 MB per file
+
+    @router.put("/files/{workspace}/{alias}/{file_path:path}")
+    async def upload_file(
+        workspace: str,
+        alias: str,
+        file_path: str,
+        request: Request,
+        stage: bool = False,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Upload a file to an artifact (max 200 MB)."""
+        cl = request.headers.get("content-length")
+        if cl and int(cl) > _MAX_UPLOAD_SIZE:
+            raise HTTPException(status_code=413, detail="File too large (max 200 MB)")
+        content_type = request.headers.get("content-type", "")
+        if "multipart/form-data" in content_type:
+            # Client sent multipart form — parse it and extract the file
+            form = await request.form()
+            upload = form.get("file")
+            if upload is None:
+                # Try first field if "file" key not found
+                for v in form.values():
+                    if hasattr(v, "read"):
+                        upload = v
+                        break
+            if upload is not None and hasattr(upload, "read"):
+                data = await upload.read()
+            else:
+                raise HTTPException(status_code=400, detail="multipart/form-data request must include a file field")
+        else:
+            data = await request.body()
+        if len(data) > _MAX_UPLOAD_SIZE:
+            raise HTTPException(status_code=413, detail="File too large (max 200 MB)")
+        try:
+            return await controller.put_file(
+                user_info, f"{workspace}/{alias}", workspace,
+                file_path, data, stage=stage,
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.get("/files/{workspace}/{alias}/{file_path:path}")
+    async def download_file(
+        workspace: str,
+        alias: str,
+        file_path: str,
+        version: Optional[str] = None,
+        silent: bool = False,
+        user_info: Optional[UserInfo] = Depends(get_optional_user),
+    ):
+        """Download a file from an artifact.
+
+        HTML files are served with Content-Disposition: attachment to prevent
+        rendering in the browser. Use the /view/ endpoint to render HTML
+        (with bridge script injection and content isolation).
+        """
+        try:
+            response = await controller.get_file(
+                user_info, f"{workspace}/{alias}", workspace,
+                file_path, version=version, silent=silent,
+            )
+            # Force download for HTML files — rendering must go through /view/
+            # which injects the bridge script and enforces content isolation.
+            if file_path.endswith((".html", ".htm")):
+                filename = file_path.rsplit("/", 1)[-1]
+                response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+            return response
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @router.delete("/files/{workspace}/{alias}/{file_path:path}")
+    async def delete_file(
+        workspace: str,
+        alias: str,
+        file_path: str,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Delete a file from an artifact."""
+        try:
+            await controller.remove_file(
+                user_info, f"{workspace}/{alias}", workspace, file_path,
+            )
+            return {"status": "ok"}
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.get("/files/{workspace}/{alias}")
+    async def list_artifact_files(
+        workspace: str,
+        alias: str,
+        version: Optional[str] = None,
+        stage: bool = False,
+        prefix: str = "",
+        include_pending: bool = False,
+        offset: int = 0,
+        limit: int = 1000,
+        user_info: Optional[UserInfo] = Depends(get_optional_user),
+    ):
+        """List files in an artifact."""
+        try:
+            return await controller.list_files(
+                user_info, f"{workspace}/{alias}", workspace,
+                version=version, stage=stage, prefix=prefix,
+                include_pending=include_pending, offset=offset, limit=limit,
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    # ── Static site view ─────────────────────────────────────────────────
+
+    @router.get("/view/{workspace}/{alias}")
+    @router.get("/view/{workspace}/{alias}/{file_path:path}")
+    async def serve_view(
+        request: Request,
+        workspace: str,
+        alias: str,
+        file_path: Optional[str] = None,
+        version: Optional[str] = None,
+        user_info: Optional[UserInfo] = Depends(get_optional_user),
+    ):
+        """Serve files as a static website. Requires view_config to be enabled.
+
+        Defaults to index.html. Serves files with correct MIME types.
+
+        view_config supports:
+          - root_directory: serve files from a subdirectory
+          - inject_script: URL of a script to inject into HTML responses
+          - content_base_url: expected origin for Host verification
+            (enables per-artifact subdomain isolation)
+        """
+        try:
+            artifact_id = f"{workspace}/{alias}"
+
+            # Check view_config via a lightweight config read (no auth required)
+            view_config = await controller.get_view_config(artifact_id, workspace)
+            if view_config is None or view_config == "disabled":
+                raise HTTPException(
+                    status_code=404,
+                    detail="View not enabled for this artifact. "
+                    "Enable with: POST /artifacts/{workspace}/{alias}/enable-view",
+                )
+
+            # Default to index.html
+            if not file_path or file_path == "/":
+                file_path = "index.html"
+            if file_path.startswith("/"):
+                file_path = file_path[1:]
+
+            # Resolve view_config options
+            root_dir = "/"
+            inject_head = None
+            if isinstance(view_config, dict):
+                root_dir = view_config.get("root_directory", "/")
+
+                # Per-artifact script injection (e.g., cross-origin bridge script)
+                # Supports two modes:
+                #   - inject_code: raw JS inlined directly (most reliable, no network dependency)
+                #   - inject_script: external URL loaded via <script src="...">
+                inject_code = view_config.get("inject_code")
+                inject_script = view_config.get("inject_script")
+                if file_path.endswith(".html"):
+                    if inject_code and isinstance(inject_code, str):
+                        # Inline the code directly — no external request, no timing issues
+                        inject_head = f'<script data-remix-bridge>{inject_code}</script>'
+                    elif inject_script:
+                        # Validate inject_script is a proper HTTPS URL to prevent XSS
+                        from urllib.parse import urlparse
+                        parsed = urlparse(inject_script)
+                        if parsed.scheme in ("https", "http") and parsed.netloc and '"' not in inject_script and "'" not in inject_script and "<" not in inject_script:
+                            from html import escape
+                            inject_head = f'<script src="{escape(inject_script)}"></script>'
+
+                # Host verification: if content_base_url is set, verify the
+                # request Host matches. This enforces per-artifact origin isolation
+                # when serving from unique subdomains.
+                # Skip for subdomain-rewritten requests — the subdomain itself provides
+                # origin isolation (each artifact gets its own browser origin).
+                is_subdomain = getattr(request.state, "_subdomain_rewrite", False)
+                content_base_url = view_config.get("content_base_url")
+                if content_base_url and not is_subdomain:
+                    # Extract expected host from URL (e.g., "https://x.artifacts.amun.ai" → "x.artifacts.amun.ai")
+                    expected_host = content_base_url.split("://", 1)[-1].rstrip("/")
+                    actual_host = request.headers.get("host", "").split(":")[0]
+                    if actual_host and expected_host and actual_host != expected_host:
+                        raise HTTPException(
+                            status_code=403,
+                            detail=f"Host mismatch: expected {expected_host}",
+                        )
+
+            # Build actual file path
+            if root_dir != "/":
+                actual_path = f"{root_dir.strip('/')}/{file_path}"
+            else:
+                actual_path = file_path
+
+            # Serve the file via controller.get_file (public, no auth needed)
+            return await controller.get_file(
+                user_info, artifact_id, workspace,
+                actual_path, version=version, silent=False,
+                inject_head=inject_head,
+            )
+        except HTTPException:
+            raise
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @router.post("/artifacts/{workspace}/{alias}/enable-view")
+    async def enable_view(
+        workspace: str,
+        alias: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Quick API to enable static site hosting for an artifact.
+
+        Optional body: {"root_directory": "/dist", "headers": {"Cache-Control": "max-age=3600"}}
+        No body needed for simple enable — just POST to this endpoint.
+        """
+        try:
+            body = {}
+            try:
+                body = await request.json()
+            except Exception:
+                pass  # Empty body is fine
+
+            view_config = {
+                "enabled": True,
+            }
+            if "root_directory" in body:
+                view_config["root_directory"] = body["root_directory"]
+            if "headers" in body:
+                view_config["headers"] = body["headers"]
+            if "inject_code" in body:
+                view_config["inject_code"] = body["inject_code"]
+            if "inject_script" in body:
+                view_config["inject_script"] = body["inject_script"]
+            if "content_base_url" in body:
+                view_config["content_base_url"] = body["content_base_url"]
+
+            # Edit artifact config to add view_config
+            await controller.edit(
+                user_info, f"{workspace}/{alias}", workspace,
+                config={"view_config": view_config},
+            )
+
+            base_url = str(request.base_url).rstrip("/")
+            view_url = f"{base_url}/view/{workspace}/{alias}/"
+
+            return {
+                "status": "enabled",
+                "view_url": view_url,
+                "view_config": view_config,
+            }
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @router.post("/artifacts/{workspace}/{alias}/disable-view")
+    async def disable_view(
+        workspace: str,
+        alias: str,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Disable static site hosting for an artifact."""
+        try:
+            await controller.edit(
+                user_info, f"{workspace}/{alias}", workspace,
+                config={"view_config": "disabled"},
+            )
+            return {"status": "disabled"}
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    # ── Children endpoint ──────────────────────────────────────────────────
+
+    @router.get("/artifacts/{workspace}/{alias}/children")
+    async def list_children(
+        workspace: str,
+        alias: str,
+        keywords: Optional[str] = None,
+        filters: Optional[str] = None,
+        offset: int = 0,
+        limit: int = 100,
+        order_by: Optional[str] = None,
+        stage: Optional[str] = None,
+        user_info: Optional[UserInfo] = Depends(get_optional_user),
+    ):
+        """List child artifacts of a collection."""
+        kw_list = keywords.split(",") if keywords else None
+        filters_dict = json.loads(filters) if filters else None
+        try:
+            return await controller.list_children(
+                user_info, f"{workspace}/{alias}", workspace,
+                keywords=kw_list, filters=filters_dict,
+                offset=offset, limit=limit, order_by=order_by, stage=stage,
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    # ── ZIP download endpoint ─────────────────────────────────────────────
+
+    @router.get("/artifacts/{workspace}/{alias}/zip")
+    async def create_zip_file(
+        workspace: str,
+        alias: str,
+        file: ListType[str] = Query(None),
+        version: Optional[str] = None,
+        silent: bool = False,
+        user_info: Optional[UserInfo] = Depends(get_optional_user),
+    ):
+        """Download artifact files as a ZIP archive."""
+        try:
+            stream, total_size, artifact_alias = await controller.create_zip_stream(
+                user_info, f"{workspace}/{alias}", workspace,
+                files=file, version=version, silent=silent,
+            )
+            return StreamingResponse(
+                stream,
+                media_type="application/zip",
+                headers={
+                    "Content-Disposition": f"attachment; filename={artifact_alias}.zip",
+                    "Content-Length": str(total_size),
+                },
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    # ── Presigned URL endpoints ───────────────────────────────────────────
+
+    @router.post("/artifacts/{workspace}/{alias}/presigned-url")
+    async def get_presigned_url(
+        workspace: str,
+        alias: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Get a presigned URL for direct S3 access."""
+        body = await request.json()
+        try:
+            url = await controller.get_presigned_url(
+                user_info, f"{workspace}/{alias}", workspace,
+                body["file_path"],
+                method=body.get("method", "get_object"),
+                expires_in=body.get("expires_in", 3600),
+            )
+            return {"url": url}
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    # ── Multipart upload endpoints ────────────────────────────────────────
+
+    @router.post("/artifacts/{workspace}/{alias}/multipart/start")
+    async def start_multipart(
+        workspace: str,
+        alias: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Start a multipart upload."""
+        body = await request.json()
+        try:
+            return await controller.start_multipart_upload(
+                user_info, f"{workspace}/{alias}", workspace, body["file_path"],
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.post("/artifacts/{workspace}/{alias}/multipart/url")
+    async def get_multipart_url(
+        workspace: str,
+        alias: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Get presigned URL for uploading a part."""
+        body = await request.json()
+        try:
+            url = await controller.get_multipart_upload_url(
+                user_info, f"{workspace}/{alias}", workspace,
+                body["file_path"], body["upload_id"], body["part_number"],
+            )
+            return {"url": url}
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.post("/artifacts/{workspace}/{alias}/multipart/complete")
+    async def complete_multipart(
+        workspace: str,
+        alias: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Complete a multipart upload."""
+        body = await request.json()
+        try:
+            return await controller.complete_multipart_upload(
+                user_info, f"{workspace}/{alias}", workspace,
+                body["file_path"], body["upload_id"], body["parts"],
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    # ── Search ────────────────────────────────────────────────────────────
+
+    @router.get("/search")
+    async def search_artifacts(
+        keywords: Optional[str] = None,
+        type: Optional[str] = None,
+        workspace: Optional[str] = None,
+        scope: Optional[str] = None,
+        offset: int = 0,
+        limit: int = 100,
+        order_by: Optional[str] = None,
+        user_info: Optional[UserInfo] = Depends(get_optional_user),
+    ):
+        """Search artifacts across workspaces. Scope auto-filtered by token.
+        Admin tokens can use ?scope= to filter by scope."""
+        kw_list = keywords.split(",") if keywords else None
+        filters = {}
+        if type:
+            filters["type"] = type
+        if workspace:
+            filters["workspace"] = workspace
+        if scope:
+            filters["scope"] = scope
+        return await controller.search(
+            user_info, keywords=kw_list, filters=filters or None,
+            offset=offset, limit=limit, order_by=order_by,
+        )
+
+    @router.post("/search")
+    async def search_artifacts_post(
+        request: Request,
+        user_info: Optional[UserInfo] = Depends(get_optional_user),
+    ):
+        """Search artifacts with advanced filters (POST body)."""
+        body = await request.json()
+        kw_str = body.get("keywords")
+        kw_list = kw_str.split(",") if isinstance(kw_str, str) else kw_str
+        return await controller.search(
+            user_info,
+            keywords=kw_list,
+            filters=body.get("filters"),
+            offset=body.get("offset", 0),
+            limit=body.get("limit", 100),
+            order_by=body.get("order_by"),
+        )
+
+    # ── Vector endpoints ─────────────────────────────────────────────────
+
+    if vector_engine is not None:
+
+        @router.post("/vectors/collections")
+        async def create_vector_collection(
+            request: Request,
+            user_info: UserInfo = Depends(get_current_user),
+        ):
+            """Create a vector collection."""
+            body = await request.json()
+            try:
+                await vector_engine.create_collection(
+                    collection_name=body["collection_name"],
+                    dimension=body.get("dimension", 384),
+                    distance_metric=body.get("distance_metric", "cosine"),
+                    overwrite=body.get("overwrite", False),
+                    embedding_model=body.get("embedding_model"),
+                )
+                return {"status": "ok", "collection_name": body["collection_name"]}
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+
+        @router.delete("/vectors/collections/{collection_name}")
+        async def delete_vector_collection(
+            collection_name: str,
+            user_info: UserInfo = Depends(get_current_user),
+        ):
+            """Delete a vector collection."""
+            await vector_engine.delete_collection(collection_name)
+            return {"status": "ok"}
+
+        @router.get("/vectors/collections")
+        async def list_vector_collections(
+            user_info: Optional[UserInfo] = Depends(get_optional_user),
+        ):
+            """List all vector collections."""
+            return await vector_engine.list_collections()
+
+        @router.get("/vectors/collections/{collection_name}/count")
+        async def count_vectors(
+            collection_name: str,
+            user_info: Optional[UserInfo] = Depends(get_optional_user),
+        ):
+            """Count vectors in a collection."""
+            count = await vector_engine.count(collection_name)
+            return {"count": count}
+
+        @router.post("/vectors/collections/{collection_name}/vectors")
+        async def add_vectors(
+            collection_name: str,
+            request: Request,
+            user_info: UserInfo = Depends(get_current_user),
+        ):
+            """Add vectors to a collection."""
+            body = await request.json()
+            try:
+                ids = await vector_engine.add_vectors(
+                    collection_name,
+                    vectors=body["vectors"],
+                    update=body.get("update", False),
+                )
+                return {"ids": ids}
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+
+        @router.delete("/vectors/collections/{collection_name}/vectors")
+        async def remove_vectors(
+            collection_name: str,
+            request: Request,
+            user_info: UserInfo = Depends(get_current_user),
+        ):
+            """Remove vectors from a collection."""
+            body = await request.json()
+            await vector_engine.remove_vectors(collection_name, body["ids"])
+            return {"status": "ok"}
+
+        @router.get("/vectors/collections/{collection_name}/vectors/{vector_id}")
+        async def get_vector(
+            collection_name: str,
+            vector_id: str,
+            user_info: Optional[UserInfo] = Depends(get_optional_user),
+        ):
+            """Get a single vector by ID."""
+            try:
+                return await vector_engine.get_vector(collection_name, vector_id)
+            except ValueError as e:
+                raise HTTPException(status_code=404, detail=str(e))
+
+        @router.get("/vectors/collections/{collection_name}/vectors")
+        async def list_vectors(
+            collection_name: str,
+            offset: int = 0,
+            limit: int = 10,
+            include_vectors: bool = False,
+            pagination: bool = False,
+            user_info: Optional[UserInfo] = Depends(get_optional_user),
+        ):
+            """List vectors in a collection."""
+            try:
+                return await vector_engine.list_vectors(
+                    collection_name,
+                    offset=offset,
+                    limit=limit,
+                    include_vectors=include_vectors,
+                    pagination=pagination,
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=404, detail=str(e))
+
+        @router.post("/vectors/collections/{collection_name}/search")
+        async def search_vectors(
+            collection_name: str,
+            request: Request,
+            user_info: Optional[UserInfo] = Depends(get_optional_user),
+        ):
+            """Search vectors in a collection."""
+            body = await request.json()
+            try:
+                return await vector_engine.search_vectors(
+                    collection_name,
+                    query_vector=body.get("query_vector"),
+                    filters=body.get("filters"),
+                    limit=body.get("limit", 5),
+                    offset=body.get("offset", 0),
+                    include_vectors=body.get("include_vectors", False),
+                    order_by=body.get("order_by"),
+                    pagination=body.get("pagination", False),
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+
+    # ── Git storage endpoints ────────────────────────────────────────────
+
+    @router.get("/artifacts/{workspace}/{alias}/git/files/{file_path:path}")
+    async def get_git_file(
+        workspace: str,
+        alias: str,
+        file_path: str,
+        version: Optional[str] = None,
+        silent: bool = False,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Get a file from a git-storage artifact."""
+        try:
+            content = await controller.get_git_file(
+                user_info, alias, workspace,
+                file_path=file_path, version=version, silent=silent,
+            )
+            # Determine content type
+            import mimetypes
+            ct, _ = mimetypes.guess_type(file_path)
+            return StreamingResponse(
+                iter([content]),
+                media_type=ct or "application/octet-stream",
+                headers={"Content-Length": str(len(content))},
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.get("/artifacts/{workspace}/{alias}/git/files")
+    @router.get("/artifacts/{workspace}/{alias}/git/files/")
+    async def list_git_files(
+        workspace: str,
+        alias: str,
+        path: str = "",
+        version: Optional[str] = None,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """List files in a git-storage artifact directory."""
+        try:
+            return await controller.list_git_files(
+                user_info, alias, workspace, path=path, version=version,
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.put("/artifacts/{workspace}/{alias}/git/files/{file_path:path}")
+    async def put_git_file(
+        workspace: str,
+        alias: str,
+        file_path: str,
+        request: Request,
+        branch: Optional[str] = None,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Upload a file to git staging area. Accepts raw body or multipart."""
+        try:
+            content_type = request.headers.get("content-type", "")
+            if "multipart/form-data" in content_type:
+                form = await request.form()
+                upload = form.get("file")
+                if upload is None:
+                    raise ValueError("No file provided in multipart upload")
+                content = await upload.read()
+            else:
+                content = await request.body()
+            return await controller.put_git_file(
+                user_info, alias, workspace,
+                file_path=file_path, content=content, branch=branch,
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.post("/artifacts/{workspace}/{alias}/git/commit")
+    async def commit_git(
+        workspace: str,
+        alias: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Commit staged files to git repository."""
+        try:
+            body = await request.json()
+            return await controller.commit_git(
+                user_info, alias, workspace,
+                message=body.get("message"),
+                version=body.get("version"),
+                branch=body.get("branch"),
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    # ── Branch endpoints ──────────────────────────────────────────────────
+
+    @router.get("/artifacts/{workspace}/{alias}/git/branches")
+    async def list_branches(
+        workspace: str,
+        alias: str,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """List all branches."""
+        try:
+            return await controller.list_branches(user_info, alias, workspace)
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.post("/artifacts/{workspace}/{alias}/git/branches")
+    async def create_branch(
+        workspace: str,
+        alias: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Create a new branch."""
+        try:
+            body = await request.json()
+            return await controller.create_branch(
+                user_info, alias, workspace,
+                branch=body["branch"],
+                source=body.get("source"),
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.delete("/artifacts/{workspace}/{alias}/git/branches/{branch}")
+    async def delete_branch(
+        workspace: str,
+        alias: str,
+        branch: str,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Delete a branch."""
+        try:
+            return await controller.delete_branch(
+                user_info, alias, workspace, branch=branch,
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    # ── Pull Request endpoints ────────────────────────────────────────────
+
+    @router.post("/artifacts/{workspace}/{alias}/git/prs")
+    async def create_pr(
+        workspace: str,
+        alias: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Create a pull request."""
+        try:
+            body = await request.json()
+            return await controller.create_pr(
+                user_info, alias, workspace,
+                title=body["title"],
+                source_branch=body["source_branch"],
+                target_branch=body.get("target_branch"),
+                description=body.get("description", ""),
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.get("/artifacts/{workspace}/{alias}/git/prs")
+    async def list_prs(
+        workspace: str,
+        alias: str,
+        status: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """List pull requests."""
+        try:
+            return await controller.list_prs(
+                user_info, alias, workspace,
+                status=status, limit=limit, offset=offset,
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.get("/artifacts/{workspace}/{alias}/git/prs/{pr_number}")
+    async def get_pr(
+        workspace: str,
+        alias: str,
+        pr_number: int,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Get a pull request."""
+        try:
+            return await controller.get_pr(
+                user_info, alias, workspace, pr_number=pr_number,
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.put("/artifacts/{workspace}/{alias}/git/prs/{pr_number}")
+    async def update_pr(
+        workspace: str,
+        alias: str,
+        pr_number: int,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Update a PR."""
+        try:
+            body = await request.json()
+            return await controller.update_pr(
+                user_info, alias, workspace,
+                pr_number=pr_number,
+                title=body.get("title"),
+                description=body.get("description"),
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.post("/artifacts/{workspace}/{alias}/git/prs/{pr_number}/close")
+    async def close_pr(
+        workspace: str,
+        alias: str,
+        pr_number: int,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Close a PR without merging."""
+        try:
+            body = await request.json()
+            return await controller.close_pr(
+                user_info, alias, workspace,
+                pr_number=pr_number,
+                comment=body.get("comment"),
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.post("/artifacts/{workspace}/{alias}/git/prs/{pr_number}/merge")
+    async def merge_pr(
+        workspace: str,
+        alias: str,
+        pr_number: int,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Merge a PR."""
+        try:
+            body = await request.json()
+            return await controller.merge_pr(
+                user_info, alias, workspace,
+                pr_number=pr_number,
+                merge_strategy=body.get("strategy", "auto"),
+                comment=body.get("comment"),
+                delete_branch=body.get("delete_branch", False),
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.post("/artifacts/{workspace}/{alias}/git/prs/{pr_number}/reviews")
+    async def submit_review(
+        workspace: str,
+        alias: str,
+        pr_number: int,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Submit a review on a PR."""
+        try:
+            body = await request.json()
+            return await controller.submit_review(
+                user_info, alias, workspace,
+                pr_number=pr_number,
+                verdict=body["verdict"],
+                comment=body.get("comment", ""),
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    @router.post("/artifacts/{workspace}/{alias}/git/diff")
+    async def get_diff(
+        workspace: str,
+        alias: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Get diff between two versions/branches."""
+        try:
+            body = await request.json()
+            return await controller.get_diff(
+                user_info, alias, workspace,
+                base_version=body["base"],
+                head_version=body["head"],
+                include_content=body.get("include_content", False),
+            )
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    return router

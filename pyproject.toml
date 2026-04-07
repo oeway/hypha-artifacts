@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hypha-artifacts"
+version = "0.1.0"
+description = "Standalone artifact manager extracted from Hypha — S3 storage, PostgreSQL metadata, vector search, git integration"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.100.0",
+    "uvicorn[standard]>=0.20.0",
+    "sqlmodel>=0.0.22",
+    "sqlalchemy[asyncio]>=2.0.35",
+    "asyncpg>=0.30.0",
+    "aiobotocore>=2.1.0",
+    "python-jose[cryptography]>=3.3.0",
+    "pydantic[email]>=2.6.1",
+    "python-multipart>=0.0.18",
+    "uuid-utils>=0.9.0",
+    "httpx>=0.24.0",
+    "jinja2>=3.1.0",
+    "jsonschema>=4.0.0",
+    "numpy>=1.24.0",
+    "stream-zip>=0.0.71",
+]
+
+[project.optional-dependencies]
+pgvector = [
+    "pgvector>=0.3.0",
+    "fastembed>=0.4.2",
+]
+git = [
+    "dulwich>=0.21.7",
+    "aiohttp>=3.9.0",
+]
+all = [
+    "hypha-artifacts[pgvector,git]",
+]
+dev = [
+    "pytest>=7.0",
+    "pytest-asyncio>=0.23.0",
+    "minio>=7.1.0",
+    "docker>=7.0.0",
+]
+
+[project.scripts]
+hypha-artifacts = "hypha_artifacts.main:main"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
