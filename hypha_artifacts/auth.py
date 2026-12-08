@@ -166,6 +166,7 @@ def decode_token(token: str, view_artifact: Optional[str] = None) -> UserInfo:
         current_workspace=scope.current_workspace,
         orgs=payload.get("orgs") or [],
         aliases=payload.get("aliases") or [],
+        delegated=bool(payload.get("exact")),
     )
     # Ensure user has admin on their own workspace — EXCEPT for delegated tokens, which must
     # carry exactly the rights they were minted with (a "read-only agent key" must not quietly

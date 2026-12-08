@@ -108,11 +108,28 @@ class MeshAccessConfig:
 class MeshAuthenticator:
     """Verifies hypha-mesh agent tokens via the mesh and maps them to a UserInfo."""
 
+    # The mesh rate-limits /auth/* per source IP (30 / 10 s) and every replica shares an egress
+    # IP. Unknown tokens are verified at most this often per process; beyond it callers get a
+    # local 503 instead of getting OUR IP throttled (which would lock out every real user).
+    VERIFY_BUDGET = 10          # verifications …
+    VERIFY_WINDOW = 10.0        # … per this many seconds, per process
+    MAX_CONCURRENT_VERIFY = 8
+
     def __init__(self, config: MeshAccessConfig, transport: Optional[httpx.AsyncBaseTransport] = None):
         self.config = config
         self._client = httpx.AsyncClient(timeout=config.timeout, transport=transport)
         self._cache: Dict[str, tuple] = {}  # token hash -> (expires_monotonic, UserInfo)
         self._inflight: Dict[str, asyncio.Future] = {}
+        self._verify_times: list = []
+        self._verify_sem = asyncio.Semaphore(self.MAX_CONCURRENT_VERIFY)
+
+    def _take_verify_budget(self) -> bool:
+        now = time.monotonic()
+        self._verify_times = [t for t in self._verify_times if now - t < self.VERIFY_WINDOW]
+        if len(self._verify_times) >= self.VERIFY_BUDGET:
+            return False
+        self._verify_times.append(now)
+        return True
 
     async def aclose(self):
         await self._client.aclose()
@@ -152,7 +169,10 @@ class MeshAuthenticator:
             fut = asyncio.get_running_loop().create_future()
             self._inflight[key] = fut
             try:
-                user = await self._verify(token)
+                if not self._take_verify_budget():
+                    raise HTTPException(status_code=503, detail="Too many new sign-ins right now; retry in a few seconds")
+                async with self._verify_sem:
+                    user = await self._verify(token)
                 self._cache[key] = (time.monotonic() + self.config.cache_ttl, user)
                 if len(self._cache) > 10000:
                     self._evict()
@@ -188,6 +208,9 @@ class MeshAuthenticator:
         if resp.status_code in (401, 403):
             raise HTTPException(status_code=401, detail="Invalid or revoked token")
         if resp.status_code == 429:
+            # back off globally: burn the whole local budget for this window
+            now = time.monotonic()
+            self._verify_times = [now] * self.VERIFY_BUDGET
             raise HTTPException(status_code=503, detail="Identity provider rate-limited; retry shortly")
         if resp.status_code != 200:
             logger.warning("mesh auth unexpected status %s", resp.status_code)

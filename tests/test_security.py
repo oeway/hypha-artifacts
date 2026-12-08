@@ -230,9 +230,10 @@ async def test_view_token_exchanged_for_bound_cookie(app, owner):
             assert r.status_code == 403  # private
             r = await c.get(f"/?token={owner}&a=1", follow_redirects=False)
             assert r.status_code == 303 and r.headers["location"] == "/?a=1"
-            cookie = r.cookies.get("hart_view")
-            assert cookie and "httponly" in r.headers["set-cookie"].lower()
-            r = await c.get("/", cookies={"hart_view": cookie})
+            cookie = r.cookies.get("__Host-hart_view")
+            sc = r.headers["set-cookie"].lower()
+            assert cookie and "httponly" in sc and "secure" in sc and "path=/" in sc and "domain" not in sc
+            r = await c.get("/", cookies={"__Host-hart_view": cookie})
             assert r.status_code == 200 and b"hi" in r.content
             # the cookie JWT is useless as a bearer token on the API
         async with httpx.AsyncClient(transport=ASGITransport(app=app2), base_url="http://api.art") as c:
@@ -395,7 +396,6 @@ async def test_operator_minted_user_token_is_not_admin(client, admin_token):
     tok = r.json()["token"]
     who = (await client.get("/auth/whoami", headers=H(tok))).json()
     assert "admin" not in who["roles"] and who["workspaces"] == {"lab-x": "rw"}, who
-    # and its own delegations are exact
+    # it is a delegated token: it cannot mint (and so cannot renew/re-scope) further tokens
     r = await client.post("/auth/token", json={"workspace": "lab-x", "permission": "r"}, headers=H(tok))
-    who = (await client.get("/auth/whoami", headers=H(r.json()["token"]))).json()
-    assert who["workspaces"] == {"lab-x": "r"}, who
+    assert r.status_code == 403, r.text

@@ -59,6 +59,9 @@ class UserInfo(BaseModel):
     orgs: List[str] = []
     # Extra principal ids (e.g. legacy hypha ``github|123``) matched in config.permissions.
     aliases: List[str] = []
+    # True for tokens minted via /auth/token by a non-admin: they carry EXACTLY their workspace
+    # grants and are NOT matched by the owner's user-id/alias/org principals on artifacts.
+    delegated: bool = False
     _metadata: Dict[str, Any] = PrivateAttr(default_factory=dict)
 
     def get_workspace(self) -> str:

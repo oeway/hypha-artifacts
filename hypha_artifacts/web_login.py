@@ -40,6 +40,15 @@ logger = logging.getLogger("hypha_artifacts.web_login")
 
 LOGIN_COOKIE = "hart_login"
 LOGIN_COOKIE_PATH = "/ui/login"
+# On https the cookie is "__Host-hart_login" with Path=/ : the __Host- prefix makes browsers
+# refuse it from any other host, so a user site on <x>.artifact.aicell.io cannot plant one
+# (login CSRF). Plain http (local dev/tests) can't use the prefix.
+HOST_LOGIN_COOKIE = "__Host-hart_login"
+
+
+def _cookie(request) -> tuple:
+    """(name, path) for the login cookie on this request."""
+    return (HOST_LOGIN_COOKIE, "/") if _secure(request) else (LOGIN_COOKIE, LOGIN_COOKIE_PATH)
 CLIENT_NAME = os.environ.get("UI_CLIENT_NAME", "AICell Artifacts (KTH)")
 _BROWSER_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
@@ -153,9 +162,10 @@ def create_login_router(transport: Optional[httpx.AsyncBaseTransport] = None) ->
             "expires_in": expires_in,
             "same_tab": same_tab,
         })
+        name, path = _cookie(request)
         resp.set_cookie(
-            LOGIN_COOKIE, seal({"dc": data["device_code"], "exp": time.time() + expires_in}),
-            max_age=expires_in, path=LOGIN_COOKIE_PATH, httponly=True,
+            name, seal({"dc": data["device_code"], "exp": time.time() + expires_in}),
+            max_age=expires_in, path=path, httponly=True,
             secure=_secure(request), samesite="strict",
         )
         return resp
@@ -163,10 +173,11 @@ def create_login_router(transport: Optional[httpx.AsyncBaseTransport] = None) ->
     @router.post("/ui/login/poll", include_in_schema=False)
     async def login_poll(request: Request):
         mesh = _mesh()
-        sealed = request.cookies.get(LOGIN_COOKIE)
+        name, path = _cookie(request)
+        sealed = request.cookies.get(name)
         state = unseal(sealed) if sealed else None
         if not state:
-            return _done({"status": "expired"})
+            return _done({"status": "expired"}, request)
         async with httpx.AsyncClient(timeout=15, transport=transport or TEST_TRANSPORT) as client:
             try:
                 r = await client.post(f"{mesh.config.auth_url}/auth/device/poll",
@@ -180,7 +191,7 @@ def create_login_router(transport: Optional[httpx.AsyncBaseTransport] = None) ->
             try:
                 user = await mesh.authenticate(token)
             except HTTPException as e:
-                return _done({"status": "forbidden" if e.status_code == 403 else "denied", "detail": e.detail})
+                return _done({"status": "forbidden" if e.status_code == 403 else "denied", "detail": e.detail}, request)
             ws = (user.scope.workspaces if user.scope else {}) or {}
             return _done({
                 "status": "ok",
@@ -192,18 +203,19 @@ def create_login_router(transport: Optional[httpx.AsyncBaseTransport] = None) ->
                     "personal_workspace": user.get_workspace(),
                     "workspaces": {w: p.value for w, p in ws.items()},
                 },
-            })
+            }, request)
         err = data.get("error") if isinstance(data, dict) else None
         if err in ("authorization_pending", "slow_down"):
             return JSONResponse({"status": "pending"})
         if err == "expired_token":
-            return _done({"status": "expired"})
+            return _done({"status": "expired"}, request)
         # access_denied and anything unrecognised = denied (never spin forever)
-        return _done({"status": "denied", "detail": (data or {}).get("error_description") or err})
+        return _done({"status": "denied", "detail": (data or {}).get("error_description") or err}, request)
 
-    def _done(body: dict) -> JSONResponse:
+    def _done(body: dict, request: Request) -> JSONResponse:
         resp = JSONResponse(body)
-        resp.delete_cookie(LOGIN_COOKIE, path=LOGIN_COOKIE_PATH)
+        name, path = _cookie(request)
+        resp.delete_cookie(name, path=path, secure=_secure(request), httponly=True, samesite="strict")
         return resp
 
     return router

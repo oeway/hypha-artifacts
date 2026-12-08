@@ -24,6 +24,13 @@ from hypha_artifacts.git.s3_async import AsyncS3Client
 logger = logging.getLogger("hypha_artifacts.s3")
 
 
+_ACTIVE_EXT = (".html", ".htm", ".xhtml", ".svg", ".svgz", ".xml", ".xsl", ".js", ".mjs", ".shtml", ".swf")
+
+
+def _is_active_content(path: str) -> bool:
+    return path.lower().endswith(_ACTIVE_EXT)
+
+
 class S3Config(BaseModel):
     """S3 connection configuration."""
     endpoint_url: str
@@ -184,7 +191,7 @@ class S3Controller:
         # causing ERR_HTTP2_PROTOCOL_ERROR in browsers.
         async with self._get_client() as client:
             try:
-                await client.head_object(Bucket=self.config.bucket, Key=key)
+                head = await client.head_object(Bucket=self.config.bucket, Key=key)
             except ClientError as e:
                 code = e.response.get("Error", {}).get("Code", "")
                 if code in ("404", "NoSuchKey"):
@@ -192,7 +199,9 @@ class S3Controller:
                 raise
 
         # For HTML files with injection, buffer and modify
-        if inject_head and content_type and content_type.startswith("text/html"):
+        # (injection buffers the whole page in memory: only for reasonably sized HTML)
+        if (inject_head and content_type and content_type.startswith("text/html")
+                and head.get("ContentLength", 0) <= 5 * 1024 * 1024):
             async def stream_with_inject():
                 chunks = []
                 async with self._get_client() as client:
@@ -320,12 +329,15 @@ class S3Controller:
     ) -> str:
         """Generate a presigned URL for direct S3 access."""
         key = self._make_key(workspace, artifact_id, version_index, file_path)
+        params = {"Bucket": self.config.bucket, "Key": key}
+        if method == "get_object" and _is_active_content(file_path):
+            # HTML/SVG/XML/JS must never render inline on the storage origin either
+            from urllib.parse import quote
+            name = file_path.rsplit("/", 1)[-1]
+            params["ResponseContentDisposition"] = f"attachment; filename*=UTF-8''{quote(name)}"
+            params["ResponseContentType"] = "application/octet-stream"
         async with self._get_client(public=True) as client:
-            url = await client.generate_presigned_url(
-                method,
-                Params={"Bucket": self.config.bucket, "Key": key},
-                ExpiresIn=expires_in,
-            )
+            url = await client.generate_presigned_url(method, Params=params, ExpiresIn=expires_in)
         return url
 
     async def start_multipart_upload(

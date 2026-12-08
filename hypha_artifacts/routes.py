@@ -39,10 +39,45 @@ def _harden_download(response, file_path: str) -> None:
             response.headers["Content-Type"] = "application/octet-stream"
 
 
+MAX_FILTER_CHARS = 8192
+MAX_KEYWORDS = 20
+
+
+def _parse_keywords(keywords):
+    if not keywords:
+        return None
+    kws = [k.strip() for k in (keywords if isinstance(keywords, list) else str(keywords).split(",")) if str(k).strip()]
+    if len(kws) > MAX_KEYWORDS or any(len(str(k)) > 200 for k in kws):
+        raise HTTPException(status_code=400, detail=f"At most {MAX_KEYWORDS} keywords of up to 200 characters")
+    return kws or None
+
+
+def _parse_filters(filters):
+    if not filters:
+        return None
+    if isinstance(filters, str):
+        if len(filters) > MAX_FILTER_CHARS:
+            raise HTTPException(status_code=400, detail="filters too large")
+        try:
+            filters = json.loads(filters)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="filters must be a JSON object")
+    if not isinstance(filters, dict):
+        raise HTTPException(status_code=400, detail="filters must be a JSON object")
+    return filters
+
+
 import re as _re
 _SUBDOMAIN_LABEL = _re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 
 MAX_DELEGATED_TOKEN_TTL = int(os.environ.get("MAX_DELEGATED_TOKEN_TTL", "86400"))
+
+
+async def _require_admin(user_info: UserInfo = Depends(get_current_user)):
+    """Vector collections have no per-collection ACL yet (they are not artifacts), so only
+    operators may use them. They are disabled entirely when sharing a hypha DB."""
+    if "admin" not in (user_info.roles or []):
+        raise HTTPException(status_code=403, detail="Vector endpoints are operator-only")
 
 
 def create_router(controller: ArtifactController, vector_engine: PgVectorSearchEngine = None, *, config: dict = None) -> APIRouter:
@@ -72,6 +107,11 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         permissions = body.get("permissions", {})
         extra_scopes = body.get("extra_scopes", [])
 
+        if "admin" not in user_info.roles and user_info.delegated:
+            # A delegated token must not mint more tokens: it would let a short-lived or
+            # scoped key renew/re-scope itself forever (outliving revocation on the mesh).
+            raise HTTPException(status_code=403, detail="Delegated tokens cannot create tokens")
+
         if "admin" not in user_info.roles:
             # Non-admin can only create tokens for their own workspace
             user_id = user_info.id
@@ -79,7 +119,8 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             if not user_info.check_permission(workspace, UserPermission.read):
                 raise HTTPException(status_code=403, detail="No permission for this workspace")
             # Non-admin cannot set extra_scopes — only admin (remix server) can
-            extra_scopes = []
+            # Non-admin cannot choose scopes, and must not ESCAPE its own: inherit them.
+            extra_scopes = list(user_info.scope.extra_scopes or []) if user_info.scope else []
 
         is_admin = "admin" in user_info.roles
 
@@ -96,6 +137,13 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             # Delegated tokens are verified locally, so they outlive a revocation on the
             # identity provider — keep them short.
             expires_in = max(1, min(int(expires_in), MAX_DELEGATED_TOKEN_TTL))
+            # never outlive the credential that minted it
+            if user_info.expires_at:
+                import time as _time
+                remaining = int(float(user_info.expires_at) - _time.time())
+                if remaining <= 0:
+                    raise HTTPException(status_code=401, detail="Token expired")
+                expires_in = min(expires_in, remaining)
             # A non-admin may only delegate rights it already holds — never more, never "*".
             rank = {UserPermission.read: 1, UserPermission.read_write: 2, UserPermission.admin: 3}
             for ws, requested in list(ws_perms.items()):
@@ -161,17 +209,15 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         user_info: Optional[UserInfo] = Depends(get_optional_user),
     ):
         """List artifacts in a workspace."""
-        kw_list = keywords.split(",") if keywords else None
-        filters_dict = json.loads(filters) if filters else None
-        try:
-            return await controller.list(
-                user_info, workspace,
-                parent_id=parent_id, keywords=kw_list, filters=filters_dict,
-                offset=offset, limit=limit, order_by=order_by, stage=stage,
-                scope=scope,
-            )
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e))
+        kw_list = _parse_keywords(keywords)
+        filters_dict = _parse_filters(filters)
+        return await controller.list(
+            user_info, workspace,
+            parent_id=parent_id, keywords=kw_list, filters=filters_dict,
+            offset=offset, limit=limit, order_by=order_by, stage=stage,
+            scope=scope,
+        )
+
 
     @router.post("/artifacts/{workspace}")
     async def create_artifact(
@@ -565,13 +611,15 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
                 target = f"/{file_path or ''}" + (f"?{urlencode(rest)}" if rest else "")
                 resp = RedirectResponse(target, status_code=303)
                 resp.set_cookie(
-                    VIEW_COOKIE, generate_token(user_info, expires_in=3600, view=artifact_id),
+                    f"__Host-{VIEW_COOKIE}",  # not settable by sibling subdomains (cookie tossing)
+                    generate_token(user_info, expires_in=3600, view=artifact_id, exact=True),
                     max_age=3600, httponly=True, secure=True, samesite="lax", path="/",
                 )
                 return resp
-            if user_info is None and request.cookies.get(VIEW_COOKIE):
+            view_cookie = request.cookies.get(f"__Host-{VIEW_COOKIE}")
+            if user_info is None and view_cookie:
                 try:
-                    user_info = decode_token(request.cookies[VIEW_COOKIE], view_artifact=artifact_id)
+                    user_info = decode_token(view_cookie, view_artifact=artifact_id)
                 except HTTPException:
                     user_info = None
         try:
@@ -740,8 +788,8 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         user_info: Optional[UserInfo] = Depends(get_optional_user),
     ):
         """List child artifacts of a collection."""
-        kw_list = keywords.split(",") if keywords else None
-        filters_dict = json.loads(filters) if filters else None
+        kw_list = _parse_keywords(keywords)
+        filters_dict = _parse_filters(filters)
         try:
             return await controller.list_children(
                 user_info, f"{workspace}/{alias}", workspace,
@@ -765,6 +813,8 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         user_info: Optional[UserInfo] = Depends(get_optional_user),
     ):
         """Download artifact files as a ZIP archive."""
+        if file and len(file) > 1000:
+            raise HTTPException(status_code=400, detail="At most 1000 `file` entries per zip request")
         try:
             stream, total_size, artifact_alias = await controller.create_zip_stream(
                 user_info, f"{workspace}/{alias}", workspace,
@@ -881,7 +931,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
     ):
         """Search artifacts across workspaces. Scope auto-filtered by token.
         Admin tokens can use ?scope= to filter by scope."""
-        kw_list = keywords.split(",") if keywords else None
+        kw_list = _parse_keywords(keywords)
         filters = {}
         if type:
             filters["type"] = type
@@ -901,12 +951,11 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
     ):
         """Search artifacts with advanced filters (POST body)."""
         body = await request.json()
-        kw_str = body.get("keywords")
-        kw_list = kw_str.split(",") if isinstance(kw_str, str) else kw_str
+        kw_list = _parse_keywords(body.get("keywords"))
         return await controller.search(
             user_info,
             keywords=kw_list,
-            filters=body.get("filters"),
+            filters=_parse_filters(body.get("filters")),
             offset=body.get("offset", 0),
             limit=body.get("limit", 100),
             order_by=body.get("order_by"),
@@ -916,7 +965,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
 
     if vector_engine is not None:
 
-        @router.post("/vectors/collections")
+        @router.post("/vectors/collections", dependencies=[Depends(_require_admin)])
         async def create_vector_collection(
             request: Request,
             user_info: UserInfo = Depends(get_current_user),
@@ -935,7 +984,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
 
-        @router.delete("/vectors/collections/{collection_name}")
+        @router.delete("/vectors/collections/{collection_name}", dependencies=[Depends(_require_admin)])
         async def delete_vector_collection(
             collection_name: str,
             user_info: UserInfo = Depends(get_current_user),
@@ -944,14 +993,14 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             await vector_engine.delete_collection(collection_name)
             return {"status": "ok"}
 
-        @router.get("/vectors/collections")
+        @router.get("/vectors/collections", dependencies=[Depends(_require_admin)])
         async def list_vector_collections(
             user_info: Optional[UserInfo] = Depends(get_optional_user),
         ):
             """List all vector collections."""
             return await vector_engine.list_collections()
 
-        @router.get("/vectors/collections/{collection_name}/count")
+        @router.get("/vectors/collections/{collection_name}/count", dependencies=[Depends(_require_admin)])
         async def count_vectors(
             collection_name: str,
             user_info: Optional[UserInfo] = Depends(get_optional_user),
@@ -960,7 +1009,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             count = await vector_engine.count(collection_name)
             return {"count": count}
 
-        @router.post("/vectors/collections/{collection_name}/vectors")
+        @router.post("/vectors/collections/{collection_name}/vectors", dependencies=[Depends(_require_admin)])
         async def add_vectors(
             collection_name: str,
             request: Request,
@@ -978,7 +1027,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
 
-        @router.delete("/vectors/collections/{collection_name}/vectors")
+        @router.delete("/vectors/collections/{collection_name}/vectors", dependencies=[Depends(_require_admin)])
         async def remove_vectors(
             collection_name: str,
             request: Request,
@@ -989,7 +1038,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             await vector_engine.remove_vectors(collection_name, body["ids"])
             return {"status": "ok"}
 
-        @router.get("/vectors/collections/{collection_name}/vectors/{vector_id}")
+        @router.get("/vectors/collections/{collection_name}/vectors/{vector_id}", dependencies=[Depends(_require_admin)])
         async def get_vector(
             collection_name: str,
             vector_id: str,
@@ -1001,7 +1050,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             except ValueError as e:
                 raise HTTPException(status_code=404, detail=str(e))
 
-        @router.get("/vectors/collections/{collection_name}/vectors")
+        @router.get("/vectors/collections/{collection_name}/vectors", dependencies=[Depends(_require_admin)])
         async def list_vectors(
             collection_name: str,
             offset: int = 0,
@@ -1022,7 +1071,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             except ValueError as e:
                 raise HTTPException(status_code=404, detail=str(e))
 
-        @router.post("/vectors/collections/{collection_name}/search")
+        @router.post("/vectors/collections/{collection_name}/search", dependencies=[Depends(_require_admin)])
         async def search_vectors(
             collection_name: str,
             request: Request,
@@ -1034,7 +1083,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
                 return await vector_engine.search_vectors(
                     collection_name,
                     query_vector=body.get("query_vector"),
-                    filters=body.get("filters"),
+                    filters=_parse_filters(body.get("filters")),
                     limit=body.get("limit", 5),
                     offset=body.get("offset", 0),
                     include_vectors=body.get("include_vectors", False),

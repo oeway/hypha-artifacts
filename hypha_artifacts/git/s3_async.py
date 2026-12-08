@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import quote, urlparse
 
+import asyncio
 import aiohttp
 
 logger = logging.getLogger(__name__)
@@ -173,103 +174,57 @@ class AsyncS3Client:
             self._session = aiohttp.ClientSession(connector=connector, trust_env=False)
         return self._session
 
+    # Transient failures worth retrying: the connection dropped (S3/Ceph/MinIO reset an idle
+    # or busy connection) or the server asked us to slow down. PUT/GET/DELETE of a whole object
+    # are idempotent, so retrying is safe. 4xx (auth, missing key) is never retried.
+    MAX_ATTEMPTS = 4
+    _RETRY_EXC = (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, asyncio.TimeoutError)
+
+    async def _request(self, method: str, bucket: str, key: str, body: bytes = b""):
+        last_exc = None
+        for attempt in range(self.MAX_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(min(2.0, 0.2 * 2 ** (attempt - 1)))
+            # SigV4 hashes the whole body: off the event loop for large payloads
+            args = (method, self._endpoint_url, bucket, key, body,
+                    self._access_key, self._secret_key, self._region)
+            if len(body) > 1024 * 1024:
+                headers, url = await asyncio.to_thread(_create_authorization_header, *args)
+            else:
+                headers, url = _create_authorization_header(*args)
+            session = await self._get_session()
+            try:
+                async with session.request(method, url, data=body if body else None, headers=headers) as response:
+                    if response.status in (500, 502, 503, 504):
+                        last_exc = Exception(f"S3 {method} {response.status}: {await response.text()}")
+                        continue
+                    if method == "GET" and response.status == 404:
+                        raise FileNotFoundError(f"Object not found: {key}")
+                    if response.status >= 400:
+                        text = await response.text()
+                        raise Exception(f"S3 {method} failed: {response.status} - {text}")
+                    data = await response.read() if method == "GET" else None
+                    logger.debug(f"{method} {key} -> {response.status} (attempt {attempt + 1})")
+                    return response.status, data
+            except self._RETRY_EXC as e:
+                last_exc = e
+                logger.warning("S3 %s %s attempt %d failed: %s", method, key, attempt + 1, e)
+        raise last_exc
+
     async def put_object(self, bucket: str, key: str, body: bytes) -> dict:
-        """Upload an object to S3.
-
-        Args:
-            bucket: S3 bucket name
-            key: Object key
-            body: Object data
-
-        Returns:
-            Response metadata dict
-
-        Raises:
-            Exception: If upload fails
-        """
-        headers, url = _create_authorization_header(
-            "PUT",
-            self._endpoint_url,
-            bucket,
-            key,
-            body,
-            self._access_key,
-            self._secret_key,
-            self._region,
-        )
-
-        session = await self._get_session()
-        async with session.put(url, data=body, headers=headers) as response:
-            if response.status >= 400:
-                text = await response.text()
-                raise Exception(f"S3 PUT failed: {response.status} - {text}")
-            logger.debug(f"PUT {key} succeeded with status {response.status}")
-            return {"HTTPStatusCode": response.status}
+        """Upload an object to S3 (retried on transient failures)."""
+        status, _ = await self._request("PUT", bucket, key, body)
+        return {"HTTPStatusCode": status}
 
     async def get_object(self, bucket: str, key: str) -> bytes:
-        """Download an object from S3.
-
-        Args:
-            bucket: S3 bucket name
-            key: Object key
-
-        Returns:
-            Object data as bytes
-
-        Raises:
-            FileNotFoundError: If the object does not exist
-            Exception: If download fails
-        """
-        headers, url = _create_authorization_header(
-            "GET",
-            self._endpoint_url,
-            bucket,
-            key,
-            b"",
-            self._access_key,
-            self._secret_key,
-            self._region,
-        )
-
-        session = await self._get_session()
-        async with session.get(url, headers=headers) as response:
-            if response.status == 404:
-                raise FileNotFoundError(f"Object not found: {key}")
-            if response.status >= 400:
-                text = await response.text()
-                raise Exception(f"S3 GET failed: {response.status} - {text}")
-            logger.debug(f"GET {key} succeeded with status {response.status}")
-            return await response.read()
+        """Download an object. Raises FileNotFoundError if it does not exist."""
+        _, data = await self._request("GET", bucket, key)
+        return data
 
     async def delete_object(self, bucket: str, key: str) -> dict:
-        """Delete an object from S3.
-
-        Args:
-            bucket: S3 bucket name
-            key: Object key
-
-        Returns:
-            Response metadata dict
-        """
-        headers, url = _create_authorization_header(
-            "DELETE",
-            self._endpoint_url,
-            bucket,
-            key,
-            b"",
-            self._access_key,
-            self._secret_key,
-            self._region,
-        )
-
-        session = await self._get_session()
-        async with session.delete(url, headers=headers) as response:
-            # DELETE returns 204 No Content on success
-            if response.status >= 400:
-                text = await response.text()
-                raise Exception(f"S3 DELETE failed: {response.status} - {text}")
-            logger.debug(f"DELETE {key} succeeded with status {response.status}")
-            return {"HTTPStatusCode": response.status}
+        """Delete an object (204 on success; deleting a missing key also succeeds)."""
+        status, _ = await self._request("DELETE", bucket, key)
+        return {"HTTPStatusCode": status}
 
     async def close(self):
         """Close the client session."""
