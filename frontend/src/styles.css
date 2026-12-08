@@ -1,0 +1,109 @@
+:root {
+  --fg: #1d2330;
+  --muted: #6b7280;
+  --line: #e5e7eb;
+  --bg: #f7f8fa;
+  --card: #fff;
+  --accent: #2563eb;
+  --accent-dark: #1d4ed8;
+  --err: #b91c1c;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: var(--fg);
+  background: var(--bg);
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+a { color: var(--accent); }
+button, .button {
+  font: inherit; font-size: 14px; padding: 6px 12px; border-radius: 6px;
+  border: 1px solid var(--line); background: #fff; color: var(--fg); cursor: pointer; text-decoration: none;
+}
+button:hover, .button:hover { border-color: #c7ccd4; }
+button:disabled { opacity: .55; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.primary:hover { background: var(--accent-dark); }
+button.big { font-size: 16px; padding: 12px 20px; width: 100%; }
+button.link { border: 0; background: none; color: var(--accent); padding: 0 4px; }
+input, select { font: inherit; font-size: 14px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+.muted { color: var(--muted); }
+.small { font-size: 13px; }
+.error { color: var(--err); }
+.error.inline { font-size: 13px; margin-left: 12px; }
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.center { display: flex; justify-content: center; align-items: center; min-height: 200px; }
+.center.col { flex-direction: column; gap: 10px; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em; }
+
+/* login */
+.login { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+.login-card { width: 100%; max-width: 440px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 32px; box-shadow: 0 8px 30px rgba(0,0,0,.05); }
+.brand { display: flex; gap: 14px; align-items: center; margin-bottom: 24px; }
+.brand h1 { margin: 0; font-size: 22px; }
+.brand p { margin: 4px 0 0; font-size: 14px; }
+.brand.small { margin: 0; gap: 8px; }
+.logo { color: var(--accent); font-size: 26px; line-height: 1; }
+.brand.small .logo { font-size: 18px; }
+.waiting p { margin-top: 0; }
+.code { font-family: ui-monospace, Menlo, monospace; font-size: 30px; letter-spacing: 4px; text-align: center; padding: 14px; background: var(--bg); border-radius: 8px; margin: 12px 0 16px; }
+.footnote { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+.spinner { width: 16px; height: 16px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; display: inline-block; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* app shell */
+.app { height: 100vh; display: flex; flex-direction: column; }
+header { display: flex; align-items: center; gap: 24px; padding: 8px 16px; background: #fff; border-bottom: 1px solid var(--line); }
+header nav { display: flex; gap: 4px; flex: 1; }
+.tab { border: 0; background: none; padding: 8px 12px; border-radius: 6px; color: var(--muted); font-size: 14px; }
+.tab.active { background: var(--bg); color: var(--fg); font-weight: 600; }
+.who { font-size: 13px; color: var(--muted); display: flex; gap: 8px; align-items: center; }
+main { flex: 1; min-height: 0; }
+
+/* browser */
+.browser { height: 100%; display: flex; flex-direction: column; }
+.toolbar { padding: 8px 16px; display: flex; align-items: center; background: #fff; border-bottom: 1px solid var(--line); }
+.toolbar form { display: flex; gap: 6px; }
+.toolbar input { width: 320px; }
+.fm { flex: 1; min-height: 0; }
+.fm > .wx-theme { height: 100%; }
+
+/* viewer */
+.viewer-backdrop { position: fixed; inset: 0; background: rgba(15, 23, 42, .45); display: flex; justify-content: flex-end; z-index: 1000; }
+.viewer { width: min(1100px, 92vw); height: 100%; background: #fff; display: flex; flex-direction: column; box-shadow: -10px 0 30px rgba(0,0,0,.15); }
+.viewer-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+.viewer-title { display: flex; flex-direction: column; min-width: 0; }
+.viewer-title .muted { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.viewer-body { flex: 1; overflow: auto; padding: 16px; }
+.viewer-foot { font-size: 12px; padding: 6px 16px; border-top: 1px solid var(--line); }
+.media { max-width: 100%; max-height: calc(100vh - 160px); object-fit: contain; image-rendering: auto; }
+.pdf { width: 100%; height: calc(100vh - 150px); border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+pre.code, pre.output { margin: 0; padding: 12px; background: #f6f8fa; border-radius: 6px; overflow: auto; font-size: 13px; line-height: 1.45; }
+pre.output { background: #fff; border-left: 3px solid var(--line); margin-top: 6px; }
+.markdown { max-width: 860px; line-height: 1.6; }
+.markdown img { max-width: 100%; }
+.markdown pre { background: #f6f8fa; padding: 12px; border-radius: 6px; overflow: auto; }
+.markdown table, table.data { border-collapse: collapse; }
+.markdown th, .markdown td, table.data th, table.data td { border: 1px solid var(--line); padding: 4px 8px; font-size: 13px; }
+table.data th { position: sticky; top: 0; background: var(--bg); }
+.table-wrap { overflow: auto; }
+.notebook .cell { margin-bottom: 14px; }
+.html-view { display: flex; flex-direction: column; gap: 10px; }
+
+/* agent access */
+.agent { max-width: 900px; margin: 0 auto; padding: 24px 16px; overflow: auto; height: 100%; }
+.card { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 20px; margin-bottom: 16px; }
+.card h2 { margin-top: 0; }
+.grants { border-collapse: collapse; margin: 12px 0; width: 100%; }
+.grants th, .grants td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); font-size: 14px; }
+.copyable { position: relative; }
+.copyable pre { background: #0f172a; color: #e2e8f0; padding: 14px; border-radius: 8px; white-space: pre-wrap; word-break: break-all; font-size: 13px; margin: 0 0 12px; }
+.copyable button { position: absolute; top: 8px; right: 8px; }
+
+/* Use the system font stack inside SVAR too — its CSS names "Open Sans" from a CDN, which the
+   page CSP (font-src 'self') rightly blocks; overriding avoids even attempting the load. */
+.wx-theme, .wx-willow-theme, .wx-material-theme {
+  --wx-font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  font-family: var(--wx-font-family);
+}
+
+.pdf-pages { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.pdf-page { box-shadow: 0 1px 4px rgba(0,0,0,.15); background: #fff; max-width: 100%; min-height: 200px; }

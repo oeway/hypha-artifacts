@@ -222,13 +222,70 @@ def create_app(
     from fastapi.responses import PlainTextResponse
     from hypha_artifacts.skill import render_reference, render_skill
 
-    @app.get("/SKILL.md", include_in_schema=False)
-    @app.get("/", include_in_schema=False)
-    async def skill_md(request: Request):
+    def _skill_response(request: Request):
         return PlainTextResponse(
             render_skill(app, _base_url(request), mesh.config if mesh else None, content_domain_suffix),
             media_type="text/markdown; charset=utf-8",
         )
+
+    @app.get("/SKILL.md", include_in_schema=False)
+    async def skill_md(request: Request):
+        return _skill_response(request)
+
+    # ── Web UI ──
+    # Browsers (Accept: text/html) get the app at "/"; agents/curl get SKILL.md there.
+    from pathlib import Path
+    from fastapi.responses import HTMLResponse
+    from starlette.staticfiles import StaticFiles
+    from hypha_artifacts.web_login import create_login_router
+
+    import mimetypes
+    mimetypes.add_type("text/javascript", ".mjs")  # pdf.js module worker; slim images may lack it
+    ui_dir = Path(os.environ.get("UI_DIST_DIR", Path(__file__).parent / "ui_dist"))
+    app.include_router(create_login_router())
+
+    # Strict policy for OUR origin: only our own scripts; user content is never rendered here
+    # except as images/media (any https, e.g. presigned S3 URLs) or blob: URLs in a sandbox.
+    _extra = os.environ.get("UI_CSP_EXTRA_SRC", "")  # local dev only (e.g. http://localhost:9000)
+    UI_CSP = (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        f"img-src 'self' data: blob: https: {_extra}; media-src 'self' blob: https: {_extra}; "
+        "frame-src blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; "
+        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    )
+
+    def _ui_index():
+        index = ui_dir / "index.html"
+        if not index.is_file():
+            return None
+        return HTMLResponse(index.read_text(), headers={
+            "Content-Security-Policy": UI_CSP,
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Cache-Control": "no-cache",
+        })
+
+    @app.get("/", include_in_schema=False)
+    async def root(request: Request):
+        accept = request.headers.get("accept", "")
+        if "text/html" in accept:
+            page = _ui_index()
+            if page is not None:
+                return page
+        return _skill_response(request)
+
+    @app.get("/ui", include_in_schema=False)
+    @app.get("/ui/", include_in_schema=False)
+    async def ui_index():
+        page = _ui_index()
+        if page is None:
+            return JSONResponse(status_code=404, content={"detail": "UI not built"})
+        return page
+
+    if (ui_dir / "assets").is_dir():
+        app.mount("/ui/assets", StaticFiles(directory=ui_dir / "assets"), name="ui-assets")
+    if (ui_dir / "vendor").is_dir():
+        app.mount("/ui/vendor", StaticFiles(directory=ui_dir / "vendor"), name="ui-vendor")
 
     @app.get("/REFERENCE.md", include_in_schema=False)
     async def reference_md(request: Request):

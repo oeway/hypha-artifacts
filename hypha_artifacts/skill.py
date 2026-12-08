@@ -164,6 +164,9 @@ Files live on the KTH S3 object store; metadata (manifest, permissions, versions
 This server shares its storage with the Hypha server at hypha.aicell.io — artifacts created
 here are the same artifacts there (listings there may lag ≤60 s behind writes here).
 
+Humans: open [{b}]({b}) in a browser — sign in with Hypha, browse and preview files, and
+generate a scoped credential for an agent (it comes with ready-to-paste instructions).
+
 ## 1. Authenticate
 
 Use a hypha-mesh (Mycolab) token as a Bearer token:

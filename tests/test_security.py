@@ -387,3 +387,15 @@ async def test_anonymous_metadata_read_follows_permissions(client, owner):
     assert r.status_code == 403
     r = await client.get(f"/artifacts/{OWNER_WS}/pub-meta", params={"stage": "true"}, headers=H(owner))
     assert r.status_code == 200 and r.json()["manifest"]["name"] == "draft!"
+
+
+async def test_operator_minted_user_token_is_not_admin(client, admin_token):
+    r = await client.post("/auth/token", json={"user_id": "u-x", "workspace": "lab-x", "permission": "rw"},
+                          headers=H(admin_token))
+    tok = r.json()["token"]
+    who = (await client.get("/auth/whoami", headers=H(tok))).json()
+    assert "admin" not in who["roles"] and who["workspaces"] == {"lab-x": "rw"}, who
+    # and its own delegations are exact
+    r = await client.post("/auth/token", json={"workspace": "lab-x", "permission": "r"}, headers=H(tok))
+    who = (await client.get("/auth/whoami", headers=H(r.json()["token"]))).json()
+    assert who["workspaces"] == {"lab-x": "r"}, who

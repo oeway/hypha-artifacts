@@ -1,3 +1,11 @@
+# ── Web UI (Vite/React + SVAR File Manager) ──
+FROM node:22-alpine AS ui
+WORKDIR /src/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build   # -> /src/hypha_artifacts/ui_dist
+
 FROM python:3.11-slim AS builder
 COPY --from=ghcr.io/astral-sh/uv:0.9 /uv /bin/uv
 WORKDIR /app
@@ -15,6 +23,7 @@ WORKDIR /app
 COPY --from=builder /usr/local/lib/python3.11/site-packages/ /usr/local/lib/python3.11/site-packages/
 COPY --from=builder /usr/local/bin/uvicorn /usr/local/bin/uvicorn
 COPY hypha_artifacts/ hypha_artifacts/
+COPY --from=ui /src/hypha_artifacts/ui_dist/ hypha_artifacts/ui_dist/
 
 # Create non-root user
 RUN useradd -r -u 1000 -m appuser

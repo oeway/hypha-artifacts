@@ -119,7 +119,9 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         target_user = UserInfo(
             id=user_id,
             is_anonymous=False,
-            roles=["admin"] if is_admin else [],
+            # Only the admin minting for ITSELF stays admin; a token the operator mints for
+            # another user carries that user's workspace grants, not the operator's role.
+            roles=["admin"] if is_admin and user_id == user_info.id else [],
             scope=scope,
             parent=user_info.id if user_id != user_info.id else None,
             # Delegated tokens keep the caller's org/alias principals (non-admin only: an
@@ -127,7 +129,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             orgs=[] if is_admin else list(user_info.orgs),
             aliases=[] if is_admin else list(user_info.aliases),
         )
-        token = generate_token(target_user, expires_in=expires_in)
+        token = generate_token(target_user, expires_in=expires_in, exact="admin" not in target_user.roles)
         return {"token": token, "workspace": workspace, "user_id": user_id, "expires_in": expires_in}
 
     @router.get("/auth/whoami")

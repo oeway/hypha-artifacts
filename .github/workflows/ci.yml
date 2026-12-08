@@ -67,7 +67,15 @@ jobs:
           from hypha_artifacts.skill import route_table
           app = create_app(config={**get_config(), 'manage_schema': False})
           n = len(route_table(app)); print('fastapi', fastapi.__version__, 'routes', n)
-          assert n > 30, n"
+          assert n > 30, n
+          from fastapi.testclient import TestClient
+          r = TestClient(app).get('/', headers={'accept': 'text/html'})
+          assert r.status_code == 200 and 'id=\"root\"' in r.text, r.text[:200]
+          assert \"script-src 'self'\" in r.headers['content-security-policy']
+          import pathlib; assert list(pathlib.Path('hypha_artifacts/ui_dist/vendor/svar/icons/big').glob('*.svg'))
+          w = next(pathlib.Path('hypha_artifacts/ui_dist/assets').glob('pdf.worker*')).name
+          assert 'javascript' in TestClient(app).get('/ui/assets/' + w).headers['content-type']
+          print('ui ok')"
       - name: Push
         uses: docker/build-push-action@v5
         with:

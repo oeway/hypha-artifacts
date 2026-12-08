@@ -274,3 +274,13 @@ async def test_local_user_cannot_mint_wildcard(client):
     tok = make_token("plain", "plain-ws")
     r = await client.post("/auth/token", json={"permissions": {"*": "a"}}, headers=H(tok))
     assert r.status_code == 403
+
+
+async def test_delegated_token_has_exactly_requested_rights(client, mesh):
+    r = await client.post("/auth/token", json={"workspace": LAB_WS, "permission": "r"}, headers=H("tok-alice"))
+    tok_ = r.json()["token"]
+    who = (await client.get("/auth/whoami", headers=H(tok_))).json()
+    assert who["workspaces"] == {LAB_WS: "r"}, who   # NOT also admin of ws-user-u-alice
+    assert who["orgs"] == ["aicell-lab"]
+    r = await client.post("/artifacts/ws-user-u-alice", json={"alias": "x", "manifest": {"name": "x"}}, headers=H(tok_))
+    assert r.status_code == 403

@@ -103,7 +103,8 @@ def create_scope(
     )
 
 
-def generate_token(user_info: UserInfo, expires_in: int = 3600, view: Optional[str] = None) -> str:
+def generate_token(user_info: UserInfo, expires_in: int = 3600, view: Optional[str] = None,
+                   exact: bool = False) -> str:
     """Generate a JWT token for a user."""
     now = datetime.datetime.now(datetime.timezone.utc)
     expires_at = now + datetime.timedelta(seconds=expires_in)
@@ -122,6 +123,8 @@ def generate_token(user_info: UserInfo, expires_in: int = 3600, view: Optional[s
         payload["parent"] = user_info.parent
     if view:
         payload["view"] = view
+    if exact:
+        payload["exact"] = True
     if user_info.orgs:
         payload["orgs"] = list(user_info.orgs)
     if user_info.aliases:
@@ -164,9 +167,12 @@ def decode_token(token: str, view_artifact: Optional[str] = None) -> UserInfo:
         orgs=payload.get("orgs") or [],
         aliases=payload.get("aliases") or [],
     )
-    # Ensure user has admin on their own workspace
-    user_ws = user_info.get_workspace()
-    user_info.scope.workspaces[user_ws] = UserPermission.admin
+    # Ensure user has admin on their own workspace — EXCEPT for delegated tokens, which must
+    # carry exactly the rights they were minted with (a "read-only agent key" must not quietly
+    # be admin of its owner's personal workspace).
+    if not payload.get("exact"):
+        user_ws = user_info.get_workspace()
+        user_info.scope.workspaces[user_ws] = UserPermission.admin
     return user_info
 
 

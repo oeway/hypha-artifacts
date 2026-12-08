@@ -11,6 +11,35 @@ layout, so both see the same data.
 - Auth: admin token, its own HS256 JWTs (for service accounts / delegated tokens), and optionally
   **hypha-mesh / Mycolab** tokens, restricted to members of chosen orgs (see below).
 
+## Web UI
+
+`GET /` in a browser serves a small React app (`frontend/`, built into `hypha_artifacts/ui_dist`
+by the Docker image). Agents and curl still get `SKILL.md` at `/`.
+
+- **Sign in with Hypha.** This is the RFC 8628 device flow (`hypha_artifacts/web_login.py`). The
+  `device_code` stays in an AES-GCM-sealed HttpOnly cookie and the refresh secret is discarded.
+  Non-members are refused at sign-in.
+- **File browser.** Built on [SVAR File Manager](https://svar.dev/react/filemanager/) (MIT). It goes
+  workspace → artifact → child artifacts (`@alias`) and folders → files, with tree, table and card
+  views, search, and an info pane.
+- **In-browser rendering:**
+  - images, video and audio stream from presigned URLs;
+  - 16-bit, multi-page TIFF is decoded by utif with auto-contrast;
+  - PDF is rendered with pdf.js;
+  - markdown and notebooks are rendered with marked and DOMPurify;
+  - CSV/TSV is parsed with papaparse;
+  - JSON and code are highlighted with highlight.js;
+  - HTML is shown in an empty-sandbox iframe, so it never runs scripts.
+- **Agent access.** You choose workspaces and rights (at most what you hold) and get a delegated
+  token with exactly those rights, plus ready-to-paste agent instructions.
+- **Strict CSP:** only our own scripts run, there are no third-party loads at runtime (SVAR's icons
+  and font are vendored by `frontend/scripts/vendor-svar-assets.sh`), and user content is never
+  rendered as HTML on this origin.
+
+```bash
+cd frontend && npm ci && npm run build      # or: API=https://… npm run dev
+```
+
 ## Run
 
 ```bash

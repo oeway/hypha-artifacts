@@ -1,0 +1,26 @@
+{
+  "name": "hypha-artifacts-ui",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "vendor-svar": "./scripts/vendor-svar-assets.sh"
+  },
+  "dependencies": {
+    "@svar-ui/react-filemanager": "2.6.0",
+    "dompurify": "^3.5.1",
+    "highlight.js": "^11.12.0",
+    "marked": "^18.4.1",
+    "papaparse": "^5.7.1",
+    "pdfjs-dist": "^6.5.438",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "utif2": "^4.1.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^6.3.1",
+    "vite": "^8.4.2"
+  }
+}
