@@ -51,7 +51,25 @@ jobs:
             type=ref,event=branch
             type=sha,prefix=sha-
             type=semver,pattern={{version}}
-      - uses: docker/build-push-action@v5
+      - name: Build (load locally for smoke test)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: hypha-artifacts:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke-test the image (locked deps, generated docs non-empty)
+        run: |
+          docker run --rm -e JWT_SECRET=$(openssl rand -hex 32) hypha-artifacts:smoke python -c "
+          import fastapi; from hypha_artifacts.main import create_app, get_config
+          from hypha_artifacts.skill import route_table
+          app = create_app(config={**get_config(), 'manage_schema': False})
+          n = len(route_table(app)); print('fastapi', fastapi.__version__, 'routes', n)
+          assert n > 30, n"
+      - name: Push
+        uses: docker/build-push-action@v5
         with:
           context: .
           platforms: linux/amd64
@@ -59,4 +77,3 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max

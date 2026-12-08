@@ -2636,19 +2636,24 @@ class ArtifactController:
 
 
 def _calculate_zip_size(file_info):
-    """Calculate exact ZIP file size for Content-Length header (no compression)."""
-    # ZIP format sizes for NO_COMPRESSION_32:
-    # Local file header: 30 + len(filename)
-    # File data: file_size
-    # Data descriptor: 16 (optional, but stream-zip uses it)
-    # Central directory entry: 46 + len(filename)
-    # End of central directory: 22
-    total = 0
+    """Exact ZIP size for Content-Length (NO_COMPRESSION_32 members, as streamed).
+
+    Measured with stream-zip itself rather than a hand-kept byte formula (the old formula
+    was 2 bytes/member short, which made uvicorn abort every zip download mid-stream):
+    for zip32 stored members the header/descriptor/central-directory overhead depends only
+    on the member name, so each member's overhead = len(zip of an EMPTY member with that
+    name) - end-of-central-directory, and the data adds exactly its size.
+    """
+    from datetime import datetime
+    from stat import S_IFREG
+    from stream_zip import stream_zip, NO_COMPRESSION_32
+
+    eocd = sum(len(c) for c in stream_zip(()))
+    total = eocd
+    now = datetime.now()
     for path, size in file_info:
-        name_bytes = len(path.encode("utf-8"))
-        total += 30 + name_bytes  # local header
-        total += size  # file data
-        total += 16  # data descriptor
-        total += 46 + name_bytes  # central directory entry
-    total += 22  # end of central directory
+        empty = sum(len(c) for c in stream_zip(
+            [(path, now, S_IFREG | 0o600, NO_COMPRESSION_32, (b"",))]
+        ))
+        total += (empty - eocd) + int(size)
     return total

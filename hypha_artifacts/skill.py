@@ -50,11 +50,33 @@ def _body_keys(route: APIRoute) -> List[str]:
     return list(seen)
 
 
+def _iter_api_routes(routes, depth: int = 0):
+    """Yield APIRoutes, descending into router wrappers (newer FastAPI keeps included
+    routers as lazy wrapper objects instead of flattening them into app.routes)."""
+    for r in routes:
+        if isinstance(r, APIRoute):
+            yield r
+        elif depth < 5:
+            for attr in ("routes", "router", "original_router"):
+                inner = getattr(r, attr, None)
+                if inner is None:
+                    continue
+                inner_routes = inner if isinstance(inner, (list, tuple)) else getattr(inner, "routes", None)
+                if inner_routes:
+                    yield from _iter_api_routes(inner_routes, depth + 1)
+                    break
+
+
 def route_table(app: FastAPI) -> List[dict]:
     rows = []
-    for r in app.routes:
-        if not isinstance(r, APIRoute) or r.path in _HIDDEN or not r.include_in_schema:
+    seen = set()
+    for r in _iter_api_routes(app.routes):
+        if r.path in _HIDDEN or not r.include_in_schema:
             continue
+        key = (r.path, tuple(sorted(r.methods)))
+        if key in seen:
+            continue
+        seen.add(key)
         doc = inspect.getdoc(r.endpoint) or ""
         rows.append({
             "methods": sorted(m for m in r.methods if m != "HEAD"),
@@ -216,7 +238,7 @@ PUT also works: `POST /artifacts/{{workspace}}/{{alias}}/presigned-url` with
 
 ```bash
 curl -s $B/artifacts/$WS/my-dataset -H "$H"                       # metadata
-curl -s "$B/files/$WS/my-dataset?prefix=raw/" -H "$H"             # list files (one directory level)
+curl -s "$B/files/$WS/my-dataset?prefix=raw/" -H "$H"             # list files: recursive, [{{path,size,last_modified}}]
 curl -sL $B/files/$WS/my-dataset/raw/cells.tif -H "$H" -o cells.tif
 curl -sL "$B/artifacts/$WS/my-dataset/zip" -H "$H" -o my-dataset.zip   # whole artifact (or ?file=a&file=b)
 curl -sX POST $B/artifacts/$WS/my-dataset/presigned-url -H "$H" -H 'content-type: application/json' \\

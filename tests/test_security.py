@@ -297,7 +297,8 @@ async def test_discard_inplace_edit_restores_committed_file(client, owner):
     assert r.status_code == 404
     # backup area is cleaned up and never visible as a file
     r = await client.get(f"/files/{OWNER_WS}/inplace", headers=H(owner))
-    assert all(".stage_backup" not in f.get("name", "") for f in r.json())
+    paths = [f["path"] for f in r.json()]
+    assert paths == ["data.txt"], paths  # backup area cleaned up, never listed as a file
 
 
 async def test_commit_inplace_edit_keeps_edit(client, owner):
@@ -354,3 +355,18 @@ async def test_storage_secrets_operator_only(client, owner, admin_token):
     r = await client.put(f"/artifacts/{OWNER_WS}/s3guard/secrets", json={"S3_REGION_NAME": "eu"},
                          headers=H(admin_token))
     assert r.status_code == 200
+
+
+async def test_zip_content_length_is_exact(client, owner):
+    """uvicorn aborts a response whose body != Content-Length (httpx ASGI transport does not
+    enforce it, so compare explicitly)."""
+    await _artifact(client, owner, "zipsize", body=None, commit=False)
+    for name, n in (("data/small.bin", 262144), ("a.txt", 10), ("ünï/cødé.txt", 3)):
+        await client.put(f"/files/{OWNER_WS}/zipsize/{name}?stage=true", content=b"x" * n, headers=H(owner))
+    await client.post(f"/artifacts/{OWNER_WS}/zipsize/commit", json={}, headers=H(owner))
+    for params in ({}, {"file": "data/small.bin"}):
+        r = await client.get(f"/artifacts/{OWNER_WS}/zipsize/zip", params=params, headers=H(owner))
+        assert r.status_code == 200
+        assert int(r.headers["content-length"]) == len(r.content), params
+        import io, zipfile
+        assert zipfile.ZipFile(io.BytesIO(r.content)).testzip() is None

@@ -1,8 +1,14 @@
 FROM python:3.11-slim AS builder
+COPY --from=ghcr.io/astral-sh/uv:0.9 /uv /bin/uv
 WORKDIR /app
-COPY pyproject.toml README.md ./
+COPY pyproject.toml uv.lock README.md ./
 COPY hypha_artifacts/ hypha_artifacts/
-RUN pip install --no-cache-dir ".[all]"
+# Install EXACTLY the locked dependency set the test suite runs against (uv.lock). A plain
+# `pip install .` resolves fresh versions and once shipped FastAPI 0.165 / Starlette 1.10
+# while tests ran 0.135 — the generated API docs came out empty in production.
+RUN uv export --frozen --no-dev --extra all --no-hashes --no-emit-project -o /tmp/requirements.txt \
+ && pip install --no-cache-dir -r /tmp/requirements.txt \
+ && pip install --no-cache-dir --no-deps .
 
 FROM python:3.11-slim
 WORKDIR /app
