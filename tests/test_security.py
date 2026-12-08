@@ -370,3 +370,20 @@ async def test_zip_content_length_is_exact(client, owner):
         assert int(r.headers["content-length"]) == len(r.content), params
         import io, zipfile
         assert zipfile.ZipFile(io.BytesIO(r.content)).testzip() is None
+
+
+async def test_anonymous_metadata_read_follows_permissions(client, owner):
+    await _artifact(client, owner, "pub-meta", permissions={"*": "r"})
+    await _artifact(client, owner, "priv-meta")
+    r = await client.get(f"/artifacts/{OWNER_WS}/pub-meta")
+    assert r.status_code == 200 and r.json()["alias"] == "pub-meta"
+    assert "secrets" not in r.json()
+    r = await client.get(f"/artifacts/{OWNER_WS}/priv-meta")
+    assert r.status_code == 403
+    # staged drafts are editor-only
+    await client.put(f"/artifacts/{OWNER_WS}/pub-meta", json={"manifest": {"name": "draft!"}, "stage": True},
+                     headers=H(owner))
+    r = await client.get(f"/artifacts/{OWNER_WS}/pub-meta", params={"stage": "true"})
+    assert r.status_code == 403
+    r = await client.get(f"/artifacts/{OWNER_WS}/pub-meta", params={"stage": "true"}, headers=H(owner))
+    assert r.status_code == 200 and r.json()["manifest"]["name"] == "draft!"

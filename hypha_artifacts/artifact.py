@@ -783,6 +783,9 @@ class ArtifactController:
             async with session.begin():
                 artifact, parent = await self._get_artifact_with_parent(session, artifact_id)
                 self._check_permission_or_raise(artifact, parent, user_info, "read")
+                if stage:
+                    # Uncommitted drafts are for editors, not readers (same rule as list()).
+                    self._check_permission_or_raise(artifact, parent, user_info, "edit")
                 # Increment view count unless silent
                 if not silent:
                     stmt = (

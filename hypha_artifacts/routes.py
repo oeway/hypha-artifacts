@@ -13,7 +13,7 @@ from typing import List as ListType
 from hypha_artifacts.artifact import ArtifactController
 from hypha_artifacts.pgvector import PgVectorSearchEngine
 from hypha_artifacts.auth import get_current_user, get_optional_user, generate_token, create_scope, ADMIN_TOKEN, VIEW_COOKIE, decode_token
-from hypha_artifacts.models import UserInfo, UserPermission
+from hypha_artifacts.models import UserInfo, UserPermission, anonymous_user
 
 logger = logging.getLogger("hypha_artifacts.routes")
 
@@ -209,8 +209,9 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         user_info: Optional[UserInfo] = Depends(get_optional_user),
     ):
         """Read an artifact's metadata."""
-        if not user_info:
-            raise HTTPException(status_code=401, detail="Authentication required")
+        # Anonymous callers read only what grants "*" (permission-checked in the controller),
+        # consistent with list/search/files and with hypha.
+        user_info = user_info or anonymous_user()
         try:
             return await controller.read(
                 user_info, f"{workspace}/{alias}", workspace,
