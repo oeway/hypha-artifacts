@@ -14,7 +14,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import SQLModel, Field, Relationship
 
-from hypha_artifacts.models import UserInfo, UserPermission
+from hypha_artifacts.models import UserInfo, UserPermission, anonymous_user
 from hypha_artifacts.s3 import S3Controller
 
 logger = logging.getLogger("hypha_artifacts.artifact")
@@ -53,6 +53,16 @@ class ArtifactModel(SQLModel, table=True):
     #   CREATE UNIQUE INDEX idx_unique_ws_scope_alias
     #   ON artifacts (workspace, COALESCE(config->>'scope', ''), alias)
     # This is created in database.py init().
+
+
+MAX_PRESIGN_EXPIRES = 3600 * 24  # presigned URLs are bearer capabilities: keep them short
+MAX_ARTIFACT_ALIAS_LENGTH = 64  # same bound as hypha (applies to NEW aliases only)
+_ALIAS_RE = re.compile(r"^[A-Za-z0-9_\-][A-Za-z0-9_.\-]*$")
+
+
+def _cap_org_grant(grant: str) -> str:
+    """An org principal can never confer more than read-write (no admin/delete-all via org)."""
+    return "rw" if grant in ("*", "rw+") else grant
 
 
 def model_to_dict(model):
@@ -197,9 +207,153 @@ def get_version_index(artifact, version):
 class ArtifactController:
     """CRUD operations for artifacts, backed by PostgreSQL + S3."""
 
-    def __init__(self, session_factory: async_sessionmaker, s3: S3Controller):
+    def __init__(
+        self,
+        session_factory: async_sessionmaker,
+        s3: S3Controller,
+        custom_s3_endpoint_allowlist: Optional[List[str]] = None,
+    ):
         self.session_factory = session_factory
         self.s3 = s3
+        # Hosts an artifact's own S3_* secrets may point at. Anything else is refused: the
+        # secrets are writable by any rw user, so an open endpoint would be an SSRF primitive.
+        self._custom_s3_hosts = {h.strip().lower() for h in (custom_s3_endpoint_allowlist or []) if h.strip()}
+        self._custom_s3_cache: Dict[tuple, S3Controller] = {}
+
+    # ── Visibility (list/search) ─────────────────────────────────────────
+
+    MAX_LIST_LIMIT = 1000
+
+    @staticmethod
+    def _principals(user_info: UserInfo) -> List[str]:
+        """config.permissions keys that apply to this caller (besides workspace grants)."""
+        principals = ["*"]
+        if not user_info.is_anonymous:
+            principals += ["@", user_info.id, *(user_info.aliases or [])]
+            principals += [f"org:{o}" for o in (user_info.orgs or [])]
+        return principals
+
+    def _visibility_condition(self, user_info: UserInfo, workspace: Optional[str] = None):
+        """SQL predicate: rows the caller may LIST. None = no restriction (all visible).
+
+        Visible if the caller can read the row's workspace, or the row (or its parent)
+        grants one of the caller's principals anything but "n" — same principals as
+        _check_permissions. Never-committed drafts additionally need write access, see
+        _draft_condition.
+        """
+        from sqlalchemy import bindparam
+        ws_perms = (user_info.scope.workspaces if user_info.scope else {}) or {}
+        if "*" in ws_perms:
+            return None
+        readable = [w for w, p in ws_perms.items() if p is not None]
+        if workspace is not None and workspace in readable:
+            return None
+        ors = []
+        if readable:
+            ors.append(ArtifactModel.workspace.in_(readable))
+        for principal in self._principals(user_info):
+            ors.append(text(
+                "(COALESCE(artifacts.config->'permissions'->>:vp, 'n') <> 'n' OR "
+                "COALESCE((SELECT pa.config->'permissions'->>:vp FROM artifacts pa "
+                "WHERE pa.id = artifacts.parent_id), 'n') <> 'n')"
+            ).bindparams(bindparam("vp", principal, unique=True)))
+        return or_(*ors)
+
+    def _draft_condition(self, user_info: UserInfo, workspace: Optional[str] = None):
+        """Hide never-committed drafts unless the caller can write the workspace."""
+        ws_perms = (user_info.scope.workspaces if user_info.scope else {}) or {}
+        if "*" in ws_perms:
+            return None
+        writable = [w for w, p in ws_perms.items() if p in (UserPermission.read_write, UserPermission.admin)]
+        if workspace is not None and workspace in writable:
+            return None
+        committed = text("COALESCE(json_array_length(artifacts.versions), 0) > 0")
+        if writable:
+            return or_(committed, ArtifactModel.workspace.in_(writable))
+        return committed
+
+    # ── Per-artifact storage (hypha-compatible) ──────────────────────────
+
+    def _s3_for(self, artifact, parent=None) -> S3Controller:
+        """Storage for an artifact — mirrors hypha ``_get_s3_config``.
+
+        Parent secrets are merged with (and overridden by) the artifact's own. If both
+        S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY are present the artifact lives on that
+        S3 (keys under S3_PREFIX, default ''); otherwise the default workspace layout.
+        """
+        secrets: Dict[str, Any] = {}
+        if parent is not None and parent.secrets:
+            secrets.update(parent.secrets)
+        if artifact is not None and artifact.secrets:
+            secrets.update(artifact.secrets)
+        key_id = secrets.get("S3_ACCESS_KEY_ID")
+        secret = secrets.get("S3_SECRET_ACCESS_KEY")
+        if not key_id or not secret:
+            return self.s3
+        endpoint = secrets.get("S3_ENDPOINT_URL") or self.s3.config.endpoint_url
+        from urllib.parse import urlparse
+        parsed = urlparse(endpoint)
+        host = (parsed.hostname or "").lower()
+        if endpoint != self.s3.config.endpoint_url and (
+            parsed.scheme != "https" or host not in self._custom_s3_hosts
+        ):
+            raise PermissionError(
+                f"Artifact storage endpoint '{host or endpoint}' is not in the allowed custom S3 hosts"
+            )
+        cfg = (endpoint, key_id, secret, secrets.get("S3_REGION_NAME") or "us-east-1",
+               secrets.get("S3_BUCKET") or self.s3.config.bucket, secrets.get("S3_PREFIX") or "",
+               secrets.get("S3_PUBLIC_ENDPOINT_URL"))
+        ctl = self._custom_s3_cache.get(cfg)
+        if ctl is None:
+            from hypha_artifacts.s3 import S3Config
+            ctl = S3Controller(S3Config(
+                endpoint_url=cfg[0], access_key_id=cfg[1], secret_access_key=cfg[2],
+                region_name=cfg[3], bucket=cfg[4], key_prefix=cfg[5], public_endpoint_url=cfg[6],
+            ))
+            self._custom_s3_cache[cfg] = ctl
+        return ctl
+
+    @staticmethod
+    def _is_inplace_staging(artifact) -> bool:
+        """Staged edit that writes onto the committed version (edit_version intent)."""
+        staging = convert_legacy_staging(artifact.staging) if artifact.staging is not None else None
+        return bool(artifact.versions) and isinstance(staging, dict) and staging.get("_intent") != "new_version"
+
+    async def _staged_write_index(self, artifact, parent, file_path: str, record: bool = True,
+                                  size: Optional[int] = None) -> int:
+        """Version index for a write; for staged artifacts records the file in staging and,
+        for in-place edits, backs up the committed bytes first (so discard can restore)."""
+        if not artifact.staging:
+            return get_version_index(artifact, None)
+        if record:
+            staging = convert_legacy_staging(artifact.staging) or {"files": [], "_intent": "new_version"}
+            files = [f for f in staging.get("files", []) if f.get("path") != file_path]
+            entry = {"path": file_path}
+            if size is not None:
+                entry["size"] = size
+            files.append(entry)
+            staging["files"] = files
+            artifact.staging = staging
+            flag_modified(artifact, "staging")
+        index = get_version_index(artifact, "stage")
+        if self._is_inplace_staging(artifact):
+            await self._s3_for(artifact, parent).backup_for_inplace_edit(
+                artifact.workspace, artifact.id, index, file_path)
+        return index
+
+    @staticmethod
+    def _guard_storage_secrets(user_info: UserInfo, secrets: Optional[Dict[str, Any]]):
+        """S3_* secrets re-point an artifact's storage (and its children's, which inherit
+        them with the parent's credentials). Only operators may set them — otherwise the
+        owner of any child could set S3_PREFIX/S3_BUCKET and reach anywhere in that bucket."""
+        if secrets and "admin" not in (user_info.roles or []):
+            bad = sorted(k for k in secrets if str(k).upper().startswith("S3_"))
+            if bad:
+                raise PermissionError(f"Only operators may set storage secrets: {bad}")
+
+    def _require_default_storage(self, artifact, parent=None):
+        if self._s3_for(artifact, parent) is not self.s3:
+            raise ValueError("This operation is not supported for artifacts on a custom S3 storage")
 
     # ── Token scope helpers ──────────────────────────────────────────────
 
@@ -291,10 +445,17 @@ class ArtifactController:
     def _check_permissions(self, artifact, user_info: UserInfo, operation: str) -> bool:
         """Check artifact-level permissions."""
         permissions = (artifact.config or {}).get("permissions", {})
-        # User ID check
-        if user_info.id in permissions:
-            if operation in expand_permission(permissions[user_info.id]):
-                return True
+        # User ID check (plus linked legacy ids, e.g. a mesh user's old hypha id)
+        for principal in [user_info.id, *(user_info.aliases or [])]:
+            if principal in permissions:
+                if operation in expand_permission(permissions[principal]):
+                    return True
+        # Org principals ``org:<slug>`` (hypha-mesh semantics: cross-workspace, capped at rw)
+        if not user_info.is_anonymous:
+            for org in user_info.orgs or []:
+                grant = permissions.get(f"org:{org}")
+                if grant and operation in expand_permission(_cap_org_grant(grant)):
+                    return True
         # Authenticated users
         if not user_info.is_anonymous and "@" in permissions:
             if operation in expand_permission(permissions["@"]):
@@ -304,6 +465,13 @@ class ArtifactController:
             if operation in expand_permission(permissions["*"]):
                 return True
         return False
+
+    def _has_permission(self, artifact, parent, user_info, operation) -> bool:
+        try:
+            self._check_permission_or_raise(artifact, parent, user_info, operation)
+            return True
+        except PermissionError:
+            return False
 
     def _check_permission_or_raise(self, artifact, parent, user_info, operation):
         """Check permission on artifact, parent, or workspace — raise if denied.
@@ -351,25 +519,35 @@ class ArtifactController:
         return key
 
     def _build_manifest_condition(self, key, operator, value):
-        """Build SQL condition for a manifest field using parameterized queries."""
+        """Build SQL condition for a manifest field using parameterized queries.
+
+        Bind names are made unique per condition (``bindparam(..., unique=True)``) so that
+        several filters in one query never collide on ``:key`` / ``:val``.
+        """
+        from sqlalchemy import bindparam
+
         key = self._sanitize_key(key)
+        k = bindparam("key", key, unique=True)
+
+        def cond(sql, **vals):
+            params = [k] + [bindparam(n, v, unique=True) for n, v in vals.items()]
+            return text(sql).bindparams(*params)
+
         if operator == "$like":
             pattern = value.replace('*', '%') if isinstance(value, str) else str(value)
-            return text(f"manifest->>:key ILIKE :val").bindparams(key=key, val=pattern)
+            return cond("manifest->>:key ILIKE :val", val=pattern)
         elif operator == "$in":
             if not isinstance(value, list) or len(value) > 100:
                 raise ValueError("$in filter must be a list with max 100 items")
-            # Use parameterized ANY() instead of string-interpolated ARRAY
-            return text(f"manifest->>:key = ANY(:vals)").bindparams(key=key, vals=value)
+            return cond("manifest->>:key = ANY(:vals)", vals=[str(v) for v in value])
         elif operator == "$all":
-            if not isinstance(value, list):
-                raise ValueError("$all filter must be a list")
-            return text(f"(manifest->:key)::jsonb @> :val::jsonb").bindparams(key=key, val=json.dumps(value))
+            if not isinstance(value, list) or len(value) > 100:
+                raise ValueError("$all filter must be a list with max 100 items")
+            return cond("CAST(manifest->:key AS jsonb) @> CAST(:val AS jsonb)", val=json.dumps(value))
         else:  # exact match
             if isinstance(value, str) and "*" in value:
-                return text(f"manifest->>:key ILIKE :val").bindparams(key=key, val=value.replace('*', '%'))
-            else:
-                return text(f"manifest->>:key = :val").bindparams(key=key, val=str(value))
+                return cond("manifest->>:key ILIKE :val", val=value.replace('*', '%'))
+            return cond("manifest->>:key = :val", val=str(value))
 
     def _process_manifest_filter(self, manifest_filter):
         """Process manifest filter with logical operators ($and, $or, $like, $in, $all)."""
@@ -459,6 +637,7 @@ class ArtifactController:
         overwrite: bool = False,
     ) -> Dict[str, Any]:
         """Create a new artifact."""
+        self._guard_storage_secrets(user_info, secrets)
         if not manifest:
             raise ValueError("Manifest must be provided.")
         manifest = make_json_safe(manifest)
@@ -475,7 +654,12 @@ class ArtifactController:
                 parent_artifact = None
                 if parent_id:
                     parent_id_full = self._resolve_artifact_id(parent_id, workspace)
-                    parent_artifact = await self._get_artifact(session, parent_id_full)
+                    parent_artifact, grandparent = await self._get_artifact_with_parent(session, parent_id_full)
+                    # Adding a child to a collection needs "attach" (or "draft" for staged
+                    # children) on that collection — r+/rw/* grant it, r does not.
+                    self._check_permission_or_raise(
+                        parent_artifact, grandparent, user_info, "draft" if stage else "attach"
+                    )
                     parent_id_db = parent_artifact.id
                     workspace = parent_artifact.workspace
                 else:
@@ -488,6 +672,14 @@ class ArtifactController:
                     alias = f"artifact-{str(uuid.uuid7())[:8]}"
                 elif alias in ("-", "~", "_"):
                     raise ValueError(f"Alias '{alias}' is reserved.")
+                if len(alias) > MAX_ARTIFACT_ALIAS_LENGTH:
+                    raise ValueError(
+                        f"Alias is too long ({len(alias)} characters); the maximum is {MAX_ARTIFACT_ALIAS_LENGTH}."
+                    )
+                if not _ALIAS_RE.match(alias):
+                    raise ValueError(
+                        "Alias may only contain letters, digits, '-', '_' and '.', and must not start with '.'"
+                    )
 
                 # Prohibit "--" in alias/workspace — breaks subdomain routing
                 # ({workspace}--{alias}.art.amun.ai uses first "--" as separator)
@@ -502,6 +694,13 @@ class ArtifactController:
                     existing = await self._get_artifact(session, f"{workspace}/{alias}", scope=token_scope)
                     if not overwrite:
                         raise FileExistsError(f"Artifact '{workspace}/{alias}' already exists.")
+                    # Overwriting replaces the artifact AND its permissions: owner-level only.
+                    existing_parent = None
+                    if existing.parent_id:
+                        existing_parent = (await session.execute(
+                            select(ArtifactModel).where(ArtifactModel.id == existing.parent_id)
+                        )).scalar_one_or_none()
+                    self._check_permission_or_raise(existing, existing_parent, user_info, "delete")
                     id = existing.id
                 except KeyError:
                     overwrite = False
@@ -557,6 +756,8 @@ class ArtifactController:
 
             # Initialize git repo if storage type is git
             if config.get("storage") == "git":
+                # Git repos always live on the default storage; refuse under a custom-S3 parent.
+                self._require_default_storage(new_artifact, parent_artifact)
                 await self._init_git_repo(new_artifact, config)
 
             return self._generate_artifact_data(new_artifact, parent_artifact)
@@ -604,6 +805,17 @@ class ArtifactController:
         finally:
             await session.close()
 
+    async def check_access(self, user_info: UserInfo, artifact_id: str, workspace: str, operation: str):
+        """Raise PermissionError/KeyError unless user_info may perform operation."""
+        artifact_id = self._resolve_artifact_id(artifact_id, workspace)
+        session = await self._get_session()
+        try:
+            async with session.begin():
+                artifact, parent = await self._get_artifact_with_parent(session, artifact_id)
+                self._check_permission_or_raise(artifact, parent, user_info, operation)
+        finally:
+            await session.close()
+
     async def get_view_config(
         self,
         artifact_id: str,
@@ -639,6 +851,7 @@ class ArtifactController:
         stage: bool = False,
     ) -> Dict[str, Any]:
         """Edit an artifact's metadata."""
+        self._guard_storage_secrets(user_info, secrets)
         artifact_id = self._resolve_artifact_id(artifact_id, workspace)
         session = await self._get_session()
         try:
@@ -746,6 +959,9 @@ class ArtifactController:
 
                 artifact.versions = versions
                 flag_modified(artifact, "versions")
+                if intent != "new_version":
+                    # In-place edit is now the committed state: drop the pristine backup.
+                    await self._s3_for(artifact, parent).clear_stage_backup(artifact.workspace, artifact.id)
                 artifact.staging = None
                 artifact.last_modified = int(time.time())
                 session.add(artifact)
@@ -775,10 +991,10 @@ class ArtifactController:
                 result = await session.execute(children_q)
                 children = result.scalars().all()
                 for child in children:
-                    await self.s3.remove_artifact_files(child.workspace, child.id)
+                    await self._s3_for(child, artifact).remove_artifact_files(child.workspace, child.id)
                     await session.delete(child)
 
-                await self.s3.remove_artifact_files(artifact.workspace, artifact.id)
+                await self._s3_for(artifact, parent).remove_artifact_files(artifact.workspace, artifact.id)
                 await session.delete(artifact)
         finally:
             await session.close()
@@ -799,7 +1015,10 @@ class ArtifactController:
         stage: Optional[str] = None,
         scope: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """List artifacts in a workspace."""
+        """List artifacts in a workspace (only those the caller may see)."""
+        user_info = user_info or anonymous_user()
+        limit = max(0, min(int(limit), self.MAX_LIST_LIMIT))
+        offset = max(0, int(offset))
         session = await self._get_session()
         try:
             async with session.begin():
@@ -815,10 +1034,22 @@ class ArtifactController:
 
                 if parent_id:
                     parent_id = self._resolve_artifact_id(parent_id, workspace)
-                    parent = await self._get_artifact(session, parent_id)
+                    parent, grandparent = await self._get_artifact_with_parent(session, parent_id)
+                    # Listing a collection's children needs "list" on the collection; the
+                    # children inherit it (as in hypha), so no per-row filter is applied.
+                    self._check_permission_or_raise(parent, grandparent, user_info, "list")
                     conditions.append(ArtifactModel.parent_id == parent.id)
+                    can_draft = self._has_permission(parent, grandparent, user_info, "edit")
                 else:
                     conditions.append(ArtifactModel.parent_id.is_(None))
+                    vis = self._visibility_condition(user_info, workspace)
+                    if vis is not None:
+                        conditions.append(vis)
+                    can_draft = False
+                if not can_draft:
+                    drafts = self._draft_condition(user_info, workspace)
+                    if drafts is not None:
+                        conditions.append(drafts)
 
                 if stage == "true":
                     conditions.append(ArtifactModel.staging.isnot(None))
@@ -873,11 +1104,17 @@ class ArtifactController:
         limit: int = 100,
         order_by: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Search artifacts across workspaces."""
+        """Search artifacts across workspaces (only those the caller may see)."""
+        user_info = user_info or anonymous_user()
+        limit = max(0, min(int(limit), self.MAX_LIST_LIMIT))
+        offset = max(0, int(offset))
         session = await self._get_session()
         try:
             async with session.begin():
                 conditions = [ArtifactModel.manifest.isnot(None)]
+                for cond in (self._visibility_condition(user_info), self._draft_condition(user_info)):
+                    if cond is not None:
+                        conditions.append(cond)
 
                 # Scope filtering for search
                 self._apply_scope_filter(conditions, user_info)
@@ -933,22 +1170,12 @@ class ArtifactController:
                 artifact, parent = await self._get_artifact_with_parent(session, artifact_id)
                 self._check_permission_or_raise(artifact, parent, user_info, "put_file")
 
-                if stage or artifact.staging:
-                    # Upload to staging version
-                    staging = convert_legacy_staging(artifact.staging) or {"files": [], "_intent": "new_version"}
-                    files = staging.get("files", [])
-                    # Remove existing entry for same path (including _remove markers)
-                    files = [f for f in files if f.get("path") != file_path]
-                    files.append({"path": file_path, "size": len(data)})
-                    staging["files"] = files
-                    artifact.staging = staging
-                    flag_modified(artifact, "staging")
-                    version_index = get_version_index(artifact, "stage")
-                    session.add(artifact)
-                else:
-                    version_index = get_version_index(artifact, None)
+                if stage and not artifact.staging:
+                    artifact.staging = {"files": [], "_intent": "new_version"}
+                version_index = await self._staged_write_index(artifact, parent, file_path, size=len(data))
+                session.add(artifact)
 
-                result = await self.s3.put_file(
+                result = await self._s3_for(artifact, parent).put_file(
                     artifact.workspace, artifact.id, version_index, file_path, data
                 )
 
@@ -983,8 +1210,7 @@ class ArtifactController:
         try:
             async with session.begin():
                 artifact, parent = await self._get_artifact_with_parent(session, artifact_id)
-                if user_info:
-                    self._check_permission_or_raise(artifact, parent, user_info, "get_file")
+                self._check_permission_or_raise(artifact, parent, user_info or anonymous_user(), "get_file")
 
                 version_index = get_version_index(artifact, version)
 
@@ -1009,7 +1235,7 @@ class ArtifactController:
                         )
                         await session.execute(stmt)
 
-                return await self.s3.get_file(
+                return await self._s3_for(artifact, parent).get_file(
                     artifact.workspace, artifact.id, version_index, file_path,
                     inject_head=inject_head,
                 )
@@ -1055,7 +1281,10 @@ class ArtifactController:
                         # File was added in staging — remove from list and delete from S3
                         files = [f for f in files if f is not staged_entry]
                         staging["files"] = files
-                        await self.s3.remove_file(
+                        if self._is_inplace_staging(artifact):
+                            await self._s3_for(artifact, parent).backup_for_inplace_edit(
+                                artifact.workspace, artifact.id, version_index, file_path)
+                        await self._s3_for(artifact, parent).remove_file(
                             artifact.workspace, artifact.id, version_index, file_path
                         )
                     else:
@@ -1071,7 +1300,7 @@ class ArtifactController:
                     # Not staged — delete directly from current version
                     versions = artifact.versions or []
                     version_index = max(0, len(versions) - 1)
-                    await self.s3.remove_file(
+                    await self._s3_for(artifact, parent).remove_file(
                         artifact.workspace, artifact.id, version_index, file_path
                     )
 
@@ -1113,12 +1342,11 @@ class ArtifactController:
         try:
             async with session.begin():
                 artifact, parent = await self._get_artifact_with_parent(session, artifact_id)
-                if user_info:
-                    self._check_permission_or_raise(artifact, parent, user_info, "list_files")
+                self._check_permission_or_raise(artifact, parent, user_info or anonymous_user(), "list_files")
 
                 version_index = get_version_index(artifact, version)
 
-                items = await self.s3.list_files(
+                items = await self._s3_for(artifact, parent).list_files(
                     artifact.workspace, artifact.id, version_index, prefix
                 )
 
@@ -1184,19 +1412,30 @@ class ArtifactController:
         method: str = "get_object",
         expires_in: int = 3600,
     ) -> str:
-        """Generate a presigned URL for direct S3 access."""
+        """Generate a presigned URL for direct S3 access.
+
+        Only GET (download) and PUT (upload) are signed — never delete/ACL/other S3 verbs.
+        PUT follows put_file: it targets the staged version and records the file in staging.
+        """
+        ops = {"get_object": "get_file", "put_object": "put_file"}
+        if method not in ops:
+            raise ValueError("method must be 'get_object' or 'put_object'")
+        S3Controller._validate_file_path(file_path)
+        expires_in = max(1, min(int(expires_in), MAX_PRESIGN_EXPIRES))
         artifact_id = self._resolve_artifact_id(artifact_id, workspace)
-        op = "get_file" if method == "get_object" else "put_file"
         session = await self._get_session()
         try:
             async with session.begin():
                 artifact, parent = await self._get_artifact_with_parent(session, artifact_id)
-                self._check_permission_or_raise(artifact, parent, user_info, op)
+                self._check_permission_or_raise(artifact, parent, user_info, ops[method])
 
-                versions = artifact.versions or []
-                version_index = max(0, len(versions) - 1)
+                if method == "put_object":
+                    version_index = await self._staged_write_index(artifact, parent, file_path)
+                    session.add(artifact)
+                else:
+                    version_index = get_version_index(artifact, None)
 
-                return await self.s3.generate_presigned_url(
+                return await self._s3_for(artifact, parent).generate_presigned_url(
                     artifact.workspace, artifact.id, version_index,
                     file_path, method, expires_in,
                 )
@@ -1219,11 +1458,10 @@ class ArtifactController:
             async with session.begin():
                 artifact, parent = await self._get_artifact_with_parent(session, artifact_id)
                 self._check_permission_or_raise(artifact, parent, user_info, "put_file")
+                version_index = await self._staged_write_index(artifact, parent, file_path)
+                session.add(artifact)
 
-                versions = artifact.versions or []
-                version_index = max(0, len(versions) - 1)
-
-                upload_id = await self.s3.start_multipart_upload(
+                upload_id = await self._s3_for(artifact, parent).start_multipart_upload(
                     artifact.workspace, artifact.id, version_index, file_path
                 )
                 return {"upload_id": upload_id, "file_path": file_path}
@@ -1246,11 +1484,9 @@ class ArtifactController:
             async with session.begin():
                 artifact, parent = await self._get_artifact_with_parent(session, artifact_id)
                 self._check_permission_or_raise(artifact, parent, user_info, "put_file")
+                version_index = get_version_index(artifact, "stage" if artifact.staging else None)
 
-                versions = artifact.versions or []
-                version_index = max(0, len(versions) - 1)
-
-                return await self.s3.generate_presigned_upload_part(
+                return await self._s3_for(artifact, parent).generate_presigned_upload_part(
                     artifact.workspace, artifact.id, version_index,
                     file_path, upload_id, part_number,
                 )
@@ -1273,11 +1509,9 @@ class ArtifactController:
             async with session.begin():
                 artifact, parent = await self._get_artifact_with_parent(session, artifact_id)
                 self._check_permission_or_raise(artifact, parent, user_info, "put_file")
+                version_index = get_version_index(artifact, "stage" if artifact.staging else None)
 
-                versions = artifact.versions or []
-                version_index = max(0, len(versions) - 1)
-
-                result = await self.s3.complete_multipart_upload(
+                result = await self._s3_for(artifact, parent).complete_multipart_upload(
                     artifact.workspace, artifact.id, version_index,
                     file_path, upload_id, parts,
                 )
@@ -1308,19 +1542,31 @@ class ArtifactController:
                     raise ValueError("No staged changes to discard.")
 
                 staging = convert_legacy_staging(artifact.staging)
-                # Clean up staging files from S3
-                if staging and staging.get("files"):
-                    versions = artifact.versions or []
-                    version_index = len(versions)  # staging version index
+                s3 = self._s3_for(artifact, parent)
+                if self._is_inplace_staging(artifact):
+                    # In-place edit wrote onto the committed version: restore the pristine
+                    # bytes, drop files that were newly added, then clear the backup (#1041).
+                    version_index = max(0, len(artifact.versions) - 1)
+                    restored = await s3.restore_stage_backup(artifact.workspace, artifact.id, version_index)
+                    for file_info in (staging or {}).get("files", []):
+                        if not isinstance(file_info, dict) or "path" not in file_info:
+                            continue
+                        if file_info.get("_remove") or file_info["path"] in restored:
+                            continue
+                        try:
+                            await s3.remove_file(artifact.workspace, artifact.id, version_index, file_info["path"])
+                        except Exception:
+                            pass  # best effort
+                    await s3.clear_stage_backup(artifact.workspace, artifact.id)
+                elif staging and staging.get("files"):
+                    # New-version staging: files live in their own v{len(versions)} folder.
+                    version_index = len(artifact.versions or [])
                     for file_info in staging["files"]:
-                        if isinstance(file_info, dict) and "path" in file_info:
+                        if isinstance(file_info, dict) and "path" in file_info and not file_info.get("_remove"):
                             try:
-                                await self.s3.remove_file(
-                                    artifact.workspace, artifact.id,
-                                    version_index, file_info["path"],
-                                )
+                                await s3.remove_file(artifact.workspace, artifact.id, version_index, file_info["path"])
                             except Exception:
-                                pass  # Best effort cleanup
+                                pass  # best effort
 
                 artifact.staging = None
                 flag_modified(artifact, "staging")
@@ -1368,6 +1614,7 @@ class ArtifactController:
             async with session.begin():
                 artifact, parent = await self._get_artifact_with_parent(session, artifact_id)
                 self._check_permission_or_raise(artifact, parent, user_info, "set_secret")
+                self._guard_storage_secrets(user_info, secrets)
                 current = artifact.secrets or {}
                 current.update(secrets)
                 artifact.secrets = current
@@ -1459,20 +1706,21 @@ class ArtifactController:
             async with session.begin():
                 artifact, parent = await self._get_artifact_with_parent(session, artifact_id)
                 self._check_permission_or_raise(artifact, parent, user_info, "get_file")
+                zip_s3 = self._s3_for(artifact, parent)
                 alias = artifact.alias or artifact.id
                 config = artifact.config or {}
                 version_index = get_version_index(artifact, version)
 
                 # Get file list with sizes
                 if files is None:
-                    s3_files = await self.s3.list_files(
+                    s3_files = await zip_s3.list_files(
                         workspace, artifact.id, version_index,
                     )
                     file_info = [(f["path"], f["size"]) for f in s3_files]
                 else:
                     file_info = []
                     for fp in files:
-                        head = await self.s3.head_file(
+                        head = await zip_s3.head_file(
                             workspace, artifact.id, version_index, fp,
                         )
                         file_info.append((fp, head["size"]))
@@ -1511,7 +1759,7 @@ class ArtifactController:
             mode = S_IFREG | 0o600
             for path, _size in file_info:
                 async def make_stream(p=path):
-                    async for chunk in self.s3.stream_file(
+                    async for chunk in zip_s3.stream_file(
                         workspace, artifact_id_val, version_index, p,
                     ):
                         yield chunk
@@ -1540,6 +1788,12 @@ class ArtifactController:
             async with session.begin():
                 source, source_parent = await self._get_artifact_with_parent(session, source_artifact_id)
                 self._check_permission_or_raise(source, source_parent, user_info, "read")
+                # Server-side copy only works within one storage; custom-S3 sources are refused.
+                self._require_default_storage(source, source_parent)
+                if target_parent_id:
+                    tp_id = self._resolve_artifact_id(target_parent_id, target_workspace or source.workspace)
+                    tp, tpp = await self._get_artifact_with_parent(session, tp_id)
+                    self._require_default_storage(tp, tpp)
 
                 if not source.versions:
                     raise ValueError("Source artifact must be committed before it can be duplicated.")
@@ -1623,10 +1877,13 @@ class ArtifactController:
         try:
             async with session.begin():
                 artifact, old_parent = await self._get_artifact_with_parent(session, artifact_id)
-                self._check_permission_or_raise(artifact, old_parent, user_info, "read")
+                # Re-parenting changes which permissions an artifact inherits: it needs edit
+                # on the artifact itself and attach on the destination collection.
+                self._check_permission_or_raise(artifact, old_parent, user_info, "edit")
 
                 if new_parent_id:
-                    new_parent = await self._get_artifact(session, new_parent_id)
+                    new_parent, new_grandparent = await self._get_artifact_with_parent(session, new_parent_id)
+                    self._check_permission_or_raise(new_parent, new_grandparent, user_info, "attach")
 
                     # Must be same workspace
                     if new_parent.workspace != artifact.workspace:
@@ -1720,6 +1977,7 @@ class ArtifactController:
 
     async def _get_git_repo(self, artifact):
         """Get an initialized S3GitRepo for a git-storage artifact."""
+        self._require_default_storage(artifact)
         from hypha_artifacts.git.repo import S3GitRepo
         config = artifact.config or {}
         if config.get("storage") != "git":

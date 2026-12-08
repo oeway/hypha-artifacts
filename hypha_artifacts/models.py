@@ -55,6 +55,10 @@ class UserInfo(BaseModel):
     parent: Optional[str] = None
     expires_at: Optional[float] = None
     current_workspace: Optional[str] = None
+    # Hypha-mesh org slugs attested for this user (matched as ``org:<slug>`` principals).
+    orgs: List[str] = []
+    # Extra principal ids (e.g. legacy hypha ``github|123``) matched in config.permissions.
+    aliases: List[str] = []
     _metadata: Dict[str, Any] = PrivateAttr(default_factory=dict)
 
     def get_workspace(self) -> str:
@@ -95,3 +99,10 @@ class UserInfo(BaseModel):
 
     def has_scope(self, required_scope: str) -> bool:
         return self.scope is not None and self.scope.has_scope(required_scope)
+
+
+def anonymous_user() -> "UserInfo":
+    """The identity used when a request carries no credential. Holds NO workspace rights:
+    it can only reach artifacts whose config.permissions grant ``*``."""
+    return UserInfo(id="anonymous", is_anonymous=True, roles=["anonymous"],
+                    scope=ScopeInfo(workspaces={}, extra_scopes=[]))

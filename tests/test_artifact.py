@@ -19,7 +19,7 @@ def auth(token: str):
 async def test_create_token_with_admin(client, admin_token, workspace):
     """Admin can generate scoped tokens."""
     resp = await client.post(
-        "/api/auth/token",
+        "/auth/token",
         json={"workspace": workspace, "user_id": "agent-1", "expires_in": 600},
         headers=auth(admin_token),
     )
@@ -33,7 +33,7 @@ async def test_create_token_with_admin(client, admin_token, workspace):
 async def test_auth_required(client):
     """Endpoints that need auth should reject unauthenticated requests."""
     resp = await client.post(
-        "/api/test-workspace/artifacts",
+        "/artifacts/test-workspace",
         json={"manifest": {"name": "test"}},
     )
     assert resp.status_code in [401, 403]
@@ -45,7 +45,7 @@ async def test_create_and_read_artifact(client, user_token, workspace):
     """Create an artifact and read it back."""
     # Create
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={
             "alias": "my-dataset",
             "manifest": {"name": "My Dataset", "description": "Test dataset"},
@@ -62,7 +62,7 @@ async def test_create_and_read_artifact(client, user_token, workspace):
 
     # Read
     resp = await client.get(
-        f"/api/{workspace}/artifacts/my-dataset",
+        f"/artifacts/{workspace}/my-dataset",
         headers=auth(user_token),
     )
     assert resp.status_code == 200
@@ -75,7 +75,7 @@ async def test_create_artifact_staged(client, user_token, workspace):
     """Create artifact in staging mode, then commit."""
     # Create staged
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={
             "alias": "staged-artifact",
             "manifest": {"name": "Staged"},
@@ -90,7 +90,7 @@ async def test_create_artifact_staged(client, user_token, workspace):
 
     # Commit
     resp = await client.post(
-        f"/api/{workspace}/artifacts/staged-artifact/commit",
+        f"/artifacts/{workspace}/staged-artifact/commit",
         json={"comment": "First commit"},
         headers=auth(user_token),
     )
@@ -105,13 +105,13 @@ async def test_edit_artifact(client, user_token, workspace):
     """Edit an artifact's manifest."""
     # Create
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "editable", "manifest": {"name": "Before"}, "type": "generic"},
         headers=auth(user_token),
     )
     # Edit
     resp = await client.put(
-        f"/api/{workspace}/artifacts/editable",
+        f"/artifacts/{workspace}/editable",
         json={"manifest": {"name": "After", "description": "Updated"}},
         headers=auth(user_token),
     )
@@ -122,19 +122,19 @@ async def test_edit_artifact(client, user_token, workspace):
 async def test_delete_artifact(client, user_token, workspace):
     """Delete an artifact."""
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "to-delete", "manifest": {"name": "Delete me"}, "type": "generic"},
         headers=auth(user_token),
     )
     resp = await client.delete(
-        f"/api/{workspace}/artifacts/to-delete",
+        f"/artifacts/{workspace}/to-delete",
         headers=auth(user_token),
     )
     assert resp.status_code == 200
 
     # Should be gone
     resp = await client.get(
-        f"/api/{workspace}/artifacts/to-delete",
+        f"/artifacts/{workspace}/to-delete",
         headers=auth(user_token),
     )
     assert resp.status_code == 404
@@ -144,12 +144,12 @@ async def test_list_artifacts(client, user_token, workspace):
     """List artifacts in a workspace."""
     for i in range(3):
         await client.post(
-            f"/api/{workspace}/artifacts",
+            f"/artifacts/{workspace}",
             json={"alias": f"list-item-{i}", "manifest": {"name": f"Item {i}"}, "type": "generic"},
             headers=auth(user_token),
         )
     resp = await client.get(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         headers=auth(user_token),
     )
     assert resp.status_code == 200
@@ -160,12 +160,12 @@ async def test_list_artifacts(client, user_token, workspace):
 async def test_duplicate_alias_rejected(client, user_token, workspace):
     """Creating artifact with same alias without overwrite should fail."""
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "unique-name", "manifest": {"name": "First"}, "type": "generic"},
         headers=auth(user_token),
     )
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "unique-name", "manifest": {"name": "Second"}, "type": "generic"},
         headers=auth(user_token),
     )
@@ -175,12 +175,12 @@ async def test_duplicate_alias_rejected(client, user_token, workspace):
 async def test_overwrite_artifact(client, user_token, workspace):
     """Overwrite an existing artifact."""
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "overwrite-me", "manifest": {"name": "V1"}, "type": "generic"},
         headers=auth(user_token),
     )
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "overwrite-me", "manifest": {"name": "V2"}, "type": "generic", "overwrite": True},
         headers=auth(user_token),
     )
@@ -194,7 +194,7 @@ async def test_collection_with_children(client, user_token, workspace):
     """Create a collection and add children."""
     # Create collection
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={
             "alias": "my-collection",
             "manifest": {"name": "Test Collection"},
@@ -208,7 +208,7 @@ async def test_collection_with_children(client, user_token, workspace):
     # Add children
     for i in range(3):
         resp = await client.post(
-            f"/api/{workspace}/artifacts",
+            f"/artifacts/{workspace}",
             json={
                 "alias": f"child-{i}",
                 "parent_id": f"{workspace}/my-collection",
@@ -221,7 +221,7 @@ async def test_collection_with_children(client, user_token, workspace):
 
     # List children
     resp = await client.get(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         params={"parent_id": f"{workspace}/my-collection"},
         headers=auth(user_token),
     )
@@ -231,7 +231,7 @@ async def test_collection_with_children(client, user_token, workspace):
 
     # Read collection should have child count
     resp = await client.get(
-        f"/api/{workspace}/artifacts/my-collection",
+        f"/artifacts/{workspace}/my-collection",
         headers=auth(user_token),
     )
     assert resp.status_code == 200
@@ -244,7 +244,7 @@ async def test_upload_and_download_file(client, user_token, workspace):
     """Upload a file and download it back."""
     # Create artifact
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "with-files", "manifest": {"name": "File test"}, "type": "generic"},
         headers=auth(user_token),
     )
@@ -252,7 +252,7 @@ async def test_upload_and_download_file(client, user_token, workspace):
     # Upload file
     file_content = b"Hello, World! This is test file content."
     resp = await client.put(
-        f"/api/{workspace}/artifacts/with-files/files/data/test.txt",
+        f"/files/{workspace}/with-files/data/test.txt",
         content=file_content,
         headers=auth(user_token),
     )
@@ -262,7 +262,7 @@ async def test_upload_and_download_file(client, user_token, workspace):
 
     # Download file
     resp = await client.get(
-        f"/api/{workspace}/artifacts/with-files/files/data/test.txt",
+        f"/files/{workspace}/with-files/data/test.txt",
         headers=auth(user_token),
     )
     assert resp.status_code == 200
@@ -270,7 +270,7 @@ async def test_upload_and_download_file(client, user_token, workspace):
 
     # List files
     resp = await client.get(
-        f"/api/{workspace}/artifacts/with-files/files",
+        f"/files/{workspace}/with-files",
         headers=auth(user_token),
     )
     assert resp.status_code == 200
@@ -282,21 +282,21 @@ async def test_upload_and_download_file(client, user_token, workspace):
 async def test_upload_multiple_files(client, user_token, workspace):
     """Upload multiple files to an artifact."""
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "multi-files", "manifest": {"name": "Multi file"}, "type": "generic"},
         headers=auth(user_token),
     )
 
     for i in range(5):
         resp = await client.put(
-            f"/api/{workspace}/artifacts/multi-files/files/file_{i}.txt",
+            f"/files/{workspace}/multi-files/file_{i}.txt",
             content=f"Content of file {i}".encode(),
             headers=auth(user_token),
         )
         assert resp.status_code == 200
 
     resp = await client.get(
-        f"/api/{workspace}/artifacts/multi-files/files",
+        f"/files/{workspace}/multi-files",
         headers=auth(user_token),
     )
     assert resp.status_code == 200
@@ -306,17 +306,17 @@ async def test_upload_multiple_files(client, user_token, workspace):
 async def test_delete_file(client, user_token, workspace):
     """Delete a file from an artifact."""
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "del-file", "manifest": {"name": "Del"}, "type": "generic"},
         headers=auth(user_token),
     )
     await client.put(
-        f"/api/{workspace}/artifacts/del-file/files/remove-me.txt",
+        f"/files/{workspace}/del-file/remove-me.txt",
         content=b"delete this",
         headers=auth(user_token),
     )
     resp = await client.delete(
-        f"/api/{workspace}/artifacts/del-file/files/remove-me.txt",
+        f"/files/{workspace}/del-file/remove-me.txt",
         headers=auth(user_token),
     )
     assert resp.status_code == 200
@@ -328,7 +328,7 @@ async def test_staged_artifact_with_files(client, user_token, workspace):
     """Create staged artifact, add files, then commit."""
     # Create staged
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={
             "alias": "staged-files",
             "manifest": {"name": "Staged with files"},
@@ -340,7 +340,7 @@ async def test_staged_artifact_with_files(client, user_token, workspace):
 
     # Upload file in staging mode
     resp = await client.put(
-        f"/api/{workspace}/artifacts/staged-files/files/data.csv?stage=true",
+        f"/files/{workspace}/staged-files/data.csv?stage=true",
         content=b"col1,col2\n1,2\n3,4",
         headers=auth(user_token),
     )
@@ -348,7 +348,7 @@ async def test_staged_artifact_with_files(client, user_token, workspace):
 
     # Commit
     resp = await client.post(
-        f"/api/{workspace}/artifacts/staged-files/commit",
+        f"/artifacts/{workspace}/staged-files/commit",
         json={"comment": "Added CSV data"},
         headers=auth(user_token),
     )
@@ -363,17 +363,17 @@ async def test_staged_artifact_with_files(client, user_token, workspace):
 async def test_presigned_url(client, user_token, workspace):
     """Get a presigned URL for download."""
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "presigned-test", "manifest": {"name": "Presigned"}, "type": "generic"},
         headers=auth(user_token),
     )
     await client.put(
-        f"/api/{workspace}/artifacts/presigned-test/files/doc.txt",
+        f"/files/{workspace}/presigned-test/doc.txt",
         content=b"presigned content",
         headers=auth(user_token),
     )
     resp = await client.post(
-        f"/api/{workspace}/artifacts/presigned-test/presigned-url",
+        f"/artifacts/{workspace}/presigned-test/presigned-url",
         json={"file_path": "doc.txt"},
         headers=auth(user_token),
     )
@@ -388,13 +388,13 @@ async def test_search_artifacts(client, user_token, workspace):
     """Search across artifacts by keywords."""
     for name in ["Alpha Model", "Beta Dataset", "Gamma Tool"]:
         await client.post(
-            f"/api/{workspace}/artifacts",
+            f"/artifacts/{workspace}",
             json={"alias": name.lower().replace(" ", "-"), "manifest": {"name": name}, "type": "generic"},
             headers=auth(user_token),
         )
 
     resp = await client.get(
-        "/api/search",
+        "/search",
         params={"keywords": "model"},
         headers=auth(user_token),
     )
@@ -409,7 +409,7 @@ async def test_permission_denied_other_workspace(client, workspace):
     """User without workspace access should be denied."""
     other_token = make_token("other-user", "other-workspace")
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "forbidden", "manifest": {"name": "No access"}, "type": "generic"},
         headers=auth(other_token),
     )

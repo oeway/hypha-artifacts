@@ -15,7 +15,7 @@ async def test_remove_staged_file(client: httpx.AsyncClient, admin_token: str):
 
     # Create staged artifact
     resp = await client.post(
-        f"/api/{ws}/artifacts",
+        f"/artifacts/{ws}",
         json={"alias": "rm-staged", "manifest": {"name": "rm-staged"}, "stage": True},
         headers=headers,
     )
@@ -23,7 +23,7 @@ async def test_remove_staged_file(client: httpx.AsyncClient, admin_token: str):
 
     # Upload file to staging
     resp = await client.put(
-        f"/api/{ws}/artifacts/rm-staged/files/readme.txt",
+        f"/files/{ws}/rm-staged/readme.txt",
         content=b"hello world",
         headers=headers,
         params={"stage": True},
@@ -32,7 +32,7 @@ async def test_remove_staged_file(client: httpx.AsyncClient, admin_token: str):
 
     # Verify file exists
     resp = await client.get(
-        f"/api/{ws}/artifacts/rm-staged/files",
+        f"/files/{ws}/rm-staged",
         headers=headers,
         params={"stage": True},
     )
@@ -42,14 +42,14 @@ async def test_remove_staged_file(client: httpx.AsyncClient, admin_token: str):
 
     # Remove file
     resp = await client.delete(
-        f"/api/{ws}/artifacts/rm-staged/files/readme.txt",
+        f"/files/{ws}/rm-staged/readme.txt",
         headers=headers,
     )
     assert resp.status_code == 200
 
     # Verify file is gone from staging listing
     resp = await client.get(
-        f"/api/{ws}/artifacts/rm-staged/files",
+        f"/files/{ws}/rm-staged",
         headers=headers,
         params={"stage": True},
     )
@@ -65,28 +65,28 @@ async def test_remove_committed_file_adds_marker(client: httpx.AsyncClient, admi
 
     # Create, upload, commit
     resp = await client.post(
-        f"/api/{ws}/artifacts",
+        f"/artifacts/{ws}",
         json={"alias": "rm-committed", "manifest": {"name": "rm-committed"}, "stage": True},
         headers=headers,
     )
     assert resp.status_code == 200
 
     await client.put(
-        f"/api/{ws}/artifacts/rm-committed/files/data.txt",
+        f"/files/{ws}/rm-committed/data.txt",
         content=b"committed data",
         headers=headers,
         params={"stage": True},
     )
 
     resp = await client.post(
-        f"/api/{ws}/artifacts/rm-committed/commit",
+        f"/artifacts/{ws}/rm-committed/commit",
         headers=headers,
     )
     assert resp.status_code == 200
 
     # Re-stage (edit)
     resp = await client.put(
-        f"/api/{ws}/artifacts/rm-committed",
+        f"/artifacts/{ws}/rm-committed",
         json={"manifest": {"name": "rm-committed", "edited": True}, "stage": True},
         headers=headers,
     )
@@ -94,7 +94,7 @@ async def test_remove_committed_file_adds_marker(client: httpx.AsyncClient, admi
 
     # Remove committed file while in staging mode
     resp = await client.delete(
-        f"/api/{ws}/artifacts/rm-committed/files/data.txt",
+        f"/files/{ws}/rm-committed/data.txt",
         headers=headers,
     )
     assert resp.status_code == 200
@@ -102,7 +102,7 @@ async def test_remove_committed_file_adds_marker(client: httpx.AsyncClient, admi
     # Read artifact to check staging has _remove marker
     # Note: API returns staging as a list (legacy format) per _generate_artifact_data
     resp = await client.get(
-        f"/api/{ws}/artifacts/rm-committed",
+        f"/artifacts/{ws}/rm-committed",
         headers=headers,
         params={"stage": True},
     )
@@ -123,7 +123,7 @@ async def test_remove_file_with_multiple_files(client: httpx.AsyncClient, admin_
     ws = "test-ws"
 
     resp = await client.post(
-        f"/api/{ws}/artifacts",
+        f"/artifacts/{ws}",
         json={"alias": "rm-multi", "manifest": {"name": "rm-multi"}, "stage": True},
         headers=headers,
     )
@@ -131,13 +131,13 @@ async def test_remove_file_with_multiple_files(client: httpx.AsyncClient, admin_
 
     # Upload two files
     await client.put(
-        f"/api/{ws}/artifacts/rm-multi/files/file1.txt",
+        f"/files/{ws}/rm-multi/file1.txt",
         content=b"file one",
         headers=headers,
         params={"stage": True},
     )
     await client.put(
-        f"/api/{ws}/artifacts/rm-multi/files/file2.txt",
+        f"/files/{ws}/rm-multi/file2.txt",
         content=b"file two",
         headers=headers,
         params={"stage": True},
@@ -145,13 +145,13 @@ async def test_remove_file_with_multiple_files(client: httpx.AsyncClient, admin_
 
     # Remove only file1
     await client.delete(
-        f"/api/{ws}/artifacts/rm-multi/files/file1.txt",
+        f"/files/{ws}/rm-multi/file1.txt",
         headers=headers,
     )
 
     # file2 should still exist
     resp = await client.get(
-        f"/api/{ws}/artifacts/rm-multi/files",
+        f"/files/{ws}/rm-multi",
         headers=headers,
         params={"stage": True},
     )
@@ -168,7 +168,7 @@ async def test_remove_file_complete_lifecycle(client: httpx.AsyncClient, admin_t
     ws = "test-ws"
 
     resp = await client.post(
-        f"/api/{ws}/artifacts",
+        f"/artifacts/{ws}",
         json={"alias": "rm-lifecycle", "manifest": {"name": "rm-lifecycle"}, "stage": True},
         headers=headers,
     )
@@ -176,17 +176,17 @@ async def test_remove_file_complete_lifecycle(client: httpx.AsyncClient, admin_t
 
     # Upload, remove, upload different file
     await client.put(
-        f"/api/{ws}/artifacts/rm-lifecycle/files/temp.txt",
+        f"/files/{ws}/rm-lifecycle/temp.txt",
         content=b"temporary",
         headers=headers,
         params={"stage": True},
     )
     await client.delete(
-        f"/api/{ws}/artifacts/rm-lifecycle/files/temp.txt",
+        f"/files/{ws}/rm-lifecycle/temp.txt",
         headers=headers,
     )
     await client.put(
-        f"/api/{ws}/artifacts/rm-lifecycle/files/final.txt",
+        f"/files/{ws}/rm-lifecycle/final.txt",
         content=b"final content",
         headers=headers,
         params={"stage": True},
@@ -194,14 +194,14 @@ async def test_remove_file_complete_lifecycle(client: httpx.AsyncClient, admin_t
 
     # Commit
     resp = await client.post(
-        f"/api/{ws}/artifacts/rm-lifecycle/commit",
+        f"/artifacts/{ws}/rm-lifecycle/commit",
         headers=headers,
     )
     assert resp.status_code == 200
 
     # Only final.txt should exist
     resp = await client.get(
-        f"/api/{ws}/artifacts/rm-lifecycle/files",
+        f"/files/{ws}/rm-lifecycle",
         headers=headers,
     )
     files = resp.json()
@@ -220,7 +220,7 @@ async def test_list_files_include_pending(client: httpx.AsyncClient, admin_token
     ws = "test-ws"
 
     resp = await client.post(
-        f"/api/{ws}/artifacts",
+        f"/artifacts/{ws}",
         json={"alias": "ls-pending", "manifest": {"name": "ls-pending"}, "stage": True},
         headers=headers,
     )
@@ -228,7 +228,7 @@ async def test_list_files_include_pending(client: httpx.AsyncClient, admin_token
 
     # Upload one file
     await client.put(
-        f"/api/{ws}/artifacts/ls-pending/files/uploaded.txt",
+        f"/files/{ws}/ls-pending/uploaded.txt",
         content=b"real file",
         headers=headers,
         params={"stage": True},
@@ -236,7 +236,7 @@ async def test_list_files_include_pending(client: httpx.AsyncClient, admin_token
 
     # List without include_pending — only uploaded file
     resp = await client.get(
-        f"/api/{ws}/artifacts/ls-pending/files",
+        f"/files/{ws}/ls-pending",
         headers=headers,
         params={"stage": True},
     )
@@ -247,7 +247,7 @@ async def test_list_files_include_pending(client: httpx.AsyncClient, admin_token
     # List with include_pending — should still show just the uploaded file
     # (no pending files that aren't uploaded)
     resp = await client.get(
-        f"/api/{ws}/artifacts/ls-pending/files",
+        f"/files/{ws}/ls-pending",
         headers=headers,
         params={"stage": True, "include_pending": True},
     )
@@ -263,43 +263,43 @@ async def test_list_files_remove_filtering(client: httpx.AsyncClient, admin_toke
 
     # Create, upload 2 files, commit
     resp = await client.post(
-        f"/api/{ws}/artifacts",
+        f"/artifacts/{ws}",
         json={"alias": "ls-remove", "manifest": {"name": "ls-remove"}, "stage": True},
         headers=headers,
     )
     assert resp.status_code == 200
 
     await client.put(
-        f"/api/{ws}/artifacts/ls-remove/files/keep.txt",
+        f"/files/{ws}/ls-remove/keep.txt",
         content=b"keep me",
         headers=headers,
         params={"stage": True},
     )
     await client.put(
-        f"/api/{ws}/artifacts/ls-remove/files/remove-me.txt",
+        f"/files/{ws}/ls-remove/remove-me.txt",
         content=b"remove me",
         headers=headers,
         params={"stage": True},
     )
     await client.post(
-        f"/api/{ws}/artifacts/ls-remove/commit",
+        f"/artifacts/{ws}/ls-remove/commit",
         headers=headers,
     )
 
     # Re-stage and remove one file
     await client.put(
-        f"/api/{ws}/artifacts/ls-remove",
+        f"/artifacts/{ws}/ls-remove",
         json={"manifest": {"name": "ls-remove"}, "stage": True},
         headers=headers,
     )
     await client.delete(
-        f"/api/{ws}/artifacts/ls-remove/files/remove-me.txt",
+        f"/files/{ws}/ls-remove/remove-me.txt",
         headers=headers,
     )
 
     # List in stage mode — removed file should be filtered out
     resp = await client.get(
-        f"/api/{ws}/artifacts/ls-remove/files",
+        f"/files/{ws}/ls-remove",
         headers=headers,
         params={"stage": True},
     )
@@ -316,7 +316,7 @@ async def test_list_files_pagination(client: httpx.AsyncClient, admin_token: str
     ws = "test-ws"
 
     resp = await client.post(
-        f"/api/{ws}/artifacts",
+        f"/artifacts/{ws}",
         json={"alias": "ls-page", "manifest": {"name": "ls-page"}, "stage": True},
         headers=headers,
     )
@@ -325,17 +325,17 @@ async def test_list_files_pagination(client: httpx.AsyncClient, admin_token: str
     # Upload 5 files
     for i in range(5):
         await client.put(
-            f"/api/{ws}/artifacts/ls-page/files/file_{i:02d}.txt",
+            f"/files/{ws}/ls-page/file_{i:02d}.txt",
             content=f"content {i}".encode(),
             headers=headers,
             params={"stage": True},
         )
 
-    await client.post(f"/api/{ws}/artifacts/ls-page/commit", headers=headers)
+    await client.post(f"/artifacts/{ws}/ls-page/commit", headers=headers)
 
     # Get all files
     resp = await client.get(
-        f"/api/{ws}/artifacts/ls-page/files",
+        f"/files/{ws}/ls-page",
         headers=headers,
     )
     all_files = resp.json()
@@ -343,7 +343,7 @@ async def test_list_files_pagination(client: httpx.AsyncClient, admin_token: str
 
     # Get with limit=2
     resp = await client.get(
-        f"/api/{ws}/artifacts/ls-page/files",
+        f"/files/{ws}/ls-page",
         headers=headers,
         params={"limit": 2},
     )
@@ -352,7 +352,7 @@ async def test_list_files_pagination(client: httpx.AsyncClient, admin_token: str
 
     # Get with offset=2, limit=2
     resp = await client.get(
-        f"/api/{ws}/artifacts/ls-page/files",
+        f"/files/{ws}/ls-page",
         headers=headers,
         params={"offset": 2, "limit": 2},
     )
@@ -362,7 +362,7 @@ async def test_list_files_pagination(client: httpx.AsyncClient, admin_token: str
 
     # Get with offset=4 — should get 1 file
     resp = await client.get(
-        f"/api/{ws}/artifacts/ls-page/files",
+        f"/files/{ws}/ls-page",
         headers=headers,
         params={"offset": 4, "limit": 10},
     )
@@ -377,7 +377,7 @@ async def test_list_files_prefix_filter(client: httpx.AsyncClient, admin_token: 
     ws = "test-ws"
 
     resp = await client.post(
-        f"/api/{ws}/artifacts",
+        f"/artifacts/{ws}",
         json={"alias": "ls-prefix", "manifest": {"name": "ls-prefix"}, "stage": True},
         headers=headers,
     )
@@ -385,29 +385,29 @@ async def test_list_files_prefix_filter(client: httpx.AsyncClient, admin_token: 
 
     # Upload files in different dirs
     await client.put(
-        f"/api/{ws}/artifacts/ls-prefix/files/docs/readme.md",
+        f"/files/{ws}/ls-prefix/docs/readme.md",
         content=b"readme",
         headers=headers,
         params={"stage": True},
     )
     await client.put(
-        f"/api/{ws}/artifacts/ls-prefix/files/src/main.py",
+        f"/files/{ws}/ls-prefix/src/main.py",
         content=b"main",
         headers=headers,
         params={"stage": True},
     )
     await client.put(
-        f"/api/{ws}/artifacts/ls-prefix/files/root.txt",
+        f"/files/{ws}/ls-prefix/root.txt",
         content=b"root",
         headers=headers,
         params={"stage": True},
     )
 
-    await client.post(f"/api/{ws}/artifacts/ls-prefix/commit", headers=headers)
+    await client.post(f"/artifacts/{ws}/ls-prefix/commit", headers=headers)
 
     # Filter by docs/ prefix
     resp = await client.get(
-        f"/api/{ws}/artifacts/ls-prefix/files",
+        f"/files/{ws}/ls-prefix",
         headers=headers,
         params={"prefix": "docs/"},
     )
@@ -427,7 +427,7 @@ async def test_download_weight_tracking(client: httpx.AsyncClient, admin_token: 
 
     # Create artifact with download_weights config
     resp = await client.post(
-        f"/api/{ws}/artifacts",
+        f"/artifacts/{ws}",
         json={
             "alias": "dl-weight",
             "manifest": {"name": "dl-weight"},
@@ -440,41 +440,41 @@ async def test_download_weight_tracking(client: httpx.AsyncClient, admin_token: 
 
     # Upload files
     await client.put(
-        f"/api/{ws}/artifacts/dl-weight/files/model.bin",
+        f"/files/{ws}/dl-weight/model.bin",
         content=b"model data",
         headers=headers,
         params={"stage": True},
     )
     await client.put(
-        f"/api/{ws}/artifacts/dl-weight/files/readme.txt",
+        f"/files/{ws}/dl-weight/readme.txt",
         content=b"readme",
         headers=headers,
         params={"stage": True},
     )
-    await client.post(f"/api/{ws}/artifacts/dl-weight/commit", headers=headers)
+    await client.post(f"/artifacts/{ws}/dl-weight/commit", headers=headers)
 
     # Check initial download_count
-    resp = await client.get(f"/api/{ws}/artifacts/dl-weight", headers=headers)
+    resp = await client.get(f"/artifacts/{ws}/dl-weight", headers=headers)
     initial_count = resp.json()["download_count"]
 
     # Download model.bin (weight=10) — should increment by 10
     resp = await client.get(
-        f"/api/{ws}/artifacts/dl-weight/files/model.bin",
+        f"/files/{ws}/dl-weight/model.bin",
         headers=headers,
     )
     assert resp.status_code == 200
 
-    resp = await client.get(f"/api/{ws}/artifacts/dl-weight", headers=headers)
+    resp = await client.get(f"/artifacts/{ws}/dl-weight", headers=headers)
     assert resp.json()["download_count"] == initial_count + 10
 
     # Download readme.txt (weight=0) — should NOT increment
     resp = await client.get(
-        f"/api/{ws}/artifacts/dl-weight/files/readme.txt",
+        f"/files/{ws}/dl-weight/readme.txt",
         headers=headers,
     )
     assert resp.status_code == 200
 
-    resp = await client.get(f"/api/{ws}/artifacts/dl-weight", headers=headers)
+    resp = await client.get(f"/artifacts/{ws}/dl-weight", headers=headers)
     assert resp.json()["download_count"] == initial_count + 10
 
 
@@ -485,31 +485,31 @@ async def test_download_silent_mode(client: httpx.AsyncClient, admin_token: str)
     ws = "test-ws"
 
     resp = await client.post(
-        f"/api/{ws}/artifacts",
+        f"/artifacts/{ws}",
         json={"alias": "dl-silent", "manifest": {"name": "dl-silent"}, "stage": True},
         headers=headers,
     )
     assert resp.status_code == 200
     await client.put(
-        f"/api/{ws}/artifacts/dl-silent/files/test.txt",
+        f"/files/{ws}/dl-silent/test.txt",
         content=b"test",
         headers=headers,
         params={"stage": True},
     )
-    await client.post(f"/api/{ws}/artifacts/dl-silent/commit", headers=headers)
+    await client.post(f"/artifacts/{ws}/dl-silent/commit", headers=headers)
 
-    resp = await client.get(f"/api/{ws}/artifacts/dl-silent", headers=headers)
+    resp = await client.get(f"/artifacts/{ws}/dl-silent", headers=headers)
     initial_count = resp.json()["download_count"]
 
     # Download with silent=True
     resp = await client.get(
-        f"/api/{ws}/artifacts/dl-silent/files/test.txt",
+        f"/files/{ws}/dl-silent/test.txt",
         headers=headers,
         params={"silent": True},
     )
     assert resp.status_code == 200
 
-    resp = await client.get(f"/api/{ws}/artifacts/dl-silent", headers=headers)
+    resp = await client.get(f"/artifacts/{ws}/dl-silent", headers=headers)
     assert resp.json()["download_count"] == initial_count
 
 
@@ -524,34 +524,34 @@ async def test_version_resolution_named(client: httpx.AsyncClient, admin_token: 
 
     # Create and commit v1 (create sets _intent=new_version)
     resp = await client.post(
-        f"/api/{ws}/artifacts",
+        f"/artifacts/{ws}",
         json={"alias": "ver-named", "manifest": {"name": "ver-named"}, "stage": True, "version": "v1"},
         headers=headers,
     )
     assert resp.status_code == 200
 
     await client.put(
-        f"/api/{ws}/artifacts/ver-named/files/data.txt",
+        f"/files/{ws}/ver-named/data.txt",
         content=b"version 1 data",
         headers=headers,
         params={"stage": True},
     )
     resp = await client.post(
-        f"/api/{ws}/artifacts/ver-named/commit",
+        f"/artifacts/{ws}/ver-named/commit",
         json={"version": "v1"},
         headers=headers,
     )
     assert resp.status_code == 200
 
     # Read artifact to verify versions
-    resp = await client.get(f"/api/{ws}/artifacts/ver-named", headers=headers)
+    resp = await client.get(f"/artifacts/{ws}/ver-named", headers=headers)
     info = resp.json()
     assert len(info.get("versions", [])) == 1
     assert info["versions"][0]["version"] == "v1"
 
     # Read v1 file by name
     resp = await client.get(
-        f"/api/{ws}/artifacts/ver-named/files/data.txt",
+        f"/files/{ws}/ver-named/data.txt",
         headers=headers,
         params={"version": "v1", "silent": True},
     )
@@ -560,27 +560,27 @@ async def test_version_resolution_named(client: httpx.AsyncClient, admin_token: 
 
     # Edit version (edit_version intent updates existing version in-place)
     resp = await client.put(
-        f"/api/{ws}/artifacts/ver-named",
+        f"/artifacts/{ws}/ver-named",
         json={"manifest": {"name": "ver-named", "edited": True}, "stage": True},
         headers=headers,
     )
     assert resp.status_code == 200
 
     await client.put(
-        f"/api/{ws}/artifacts/ver-named/files/data.txt",
+        f"/files/{ws}/ver-named/data.txt",
         content=b"version 1 updated",
         headers=headers,
         params={"stage": True},
     )
     resp = await client.post(
-        f"/api/{ws}/artifacts/ver-named/commit",
+        f"/artifacts/{ws}/ver-named/commit",
         headers=headers,
     )
     assert resp.status_code == 200
 
     # Latest file should have updated content
     resp = await client.get(
-        f"/api/{ws}/artifacts/ver-named/files/data.txt",
+        f"/files/{ws}/ver-named/data.txt",
         headers=headers,
         params={"silent": True},
     )
@@ -595,21 +595,21 @@ async def test_version_resolution_invalid(client: httpx.AsyncClient, admin_token
     ws = "test-ws"
 
     resp = await client.post(
-        f"/api/{ws}/artifacts",
+        f"/artifacts/{ws}",
         json={"alias": "ver-invalid", "manifest": {"name": "ver-invalid"}, "stage": True},
         headers=headers,
     )
     assert resp.status_code == 200
     await client.put(
-        f"/api/{ws}/artifacts/ver-invalid/files/test.txt",
+        f"/files/{ws}/ver-invalid/test.txt",
         content=b"test",
         headers=headers,
         params={"stage": True},
     )
-    await client.post(f"/api/{ws}/artifacts/ver-invalid/commit", headers=headers)
+    await client.post(f"/artifacts/{ws}/ver-invalid/commit", headers=headers)
 
     resp = await client.get(
-        f"/api/{ws}/artifacts/ver-invalid/files/test.txt",
+        f"/files/{ws}/ver-invalid/test.txt",
         headers=headers,
         params={"version": "nonexistent"},
     )
@@ -626,7 +626,7 @@ async def test_nested_directory_files(client: httpx.AsyncClient, admin_token: st
     ws = "test-ws"
 
     resp = await client.post(
-        f"/api/{ws}/artifacts",
+        f"/artifacts/{ws}",
         json={"alias": "nested-dirs", "manifest": {"name": "nested-dirs"}, "stage": True},
         headers=headers,
     )
@@ -641,17 +641,17 @@ async def test_nested_directory_files(client: httpx.AsyncClient, admin_token: st
     }
     for path, content in files_data.items():
         await client.put(
-            f"/api/{ws}/artifacts/nested-dirs/files/{path}",
+            f"/files/{ws}/nested-dirs/{path}",
             content=content,
             headers=headers,
             params={"stage": True},
         )
 
-    await client.post(f"/api/{ws}/artifacts/nested-dirs/commit", headers=headers)
+    await client.post(f"/artifacts/{ws}/nested-dirs/commit", headers=headers)
 
     # List all files
     resp = await client.get(
-        f"/api/{ws}/artifacts/nested-dirs/files",
+        f"/files/{ws}/nested-dirs",
         headers=headers,
     )
     files = resp.json()
@@ -662,7 +662,7 @@ async def test_nested_directory_files(client: httpx.AsyncClient, admin_token: st
 
     # List with prefix a/b/
     resp = await client.get(
-        f"/api/{ws}/artifacts/nested-dirs/files",
+        f"/files/{ws}/nested-dirs",
         headers=headers,
         params={"prefix": "a/b/"},
     )
@@ -673,7 +673,7 @@ async def test_nested_directory_files(client: httpx.AsyncClient, admin_token: st
 
     # Download nested file
     resp = await client.get(
-        f"/api/{ws}/artifacts/nested-dirs/files/a/b/c/deep.txt",
+        f"/files/{ws}/nested-dirs/a/b/c/deep.txt",
         headers=headers,
         params={"silent": True},
     )

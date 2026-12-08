@@ -1,5 +1,6 @@
 """FastAPI HTTP routes for artifact management."""
 
+import os
 import json
 import logging
 import mimetypes
@@ -11,10 +12,37 @@ from typing import List as ListType
 
 from hypha_artifacts.artifact import ArtifactController
 from hypha_artifacts.pgvector import PgVectorSearchEngine
-from hypha_artifacts.auth import get_current_user, get_optional_user, generate_token, create_scope, ADMIN_TOKEN
+from hypha_artifacts.auth import get_current_user, get_optional_user, generate_token, create_scope, ADMIN_TOKEN, VIEW_COOKIE, decode_token
 from hypha_artifacts.models import UserInfo, UserPermission
 
 logger = logging.getLogger("hypha_artifacts.routes")
+
+
+# Types a browser may render inline from the API origin. Anything else (html, svg, xml,
+# xhtml, js, unknown...) is forced to download, so user content can never execute script
+# on artifact.aicell.io. Rendering sites goes through /view on per-artifact subdomains.
+_INLINE_SAFE_PREFIXES = ("image/png", "image/jpeg", "image/gif", "image/webp", "image/avif",
+                         "image/bmp", "video/", "audio/", "text/plain", "text/csv",
+                         "application/json", "application/pdf")
+
+
+def _harden_download(response, file_path: str) -> None:
+    from urllib.parse import quote
+    ctype = (response.headers.get("content-type") or mimetypes.guess_type(file_path)[0] or "").lower()
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    if not ctype.startswith("application/pdf"):  # Chrome's PDF viewer refuses sandboxed docs
+        response.headers["Content-Security-Policy"] = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'"
+    if not ctype.startswith(_INLINE_SAFE_PREFIXES):
+        filename = file_path.rsplit("/", 1)[-1] or "download"
+        response.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(filename)}"
+        if ctype.startswith(("text/html", "application/xhtml", "image/svg", "text/xml", "application/xml", "text/javascript", "application/javascript")):
+            response.headers["Content-Type"] = "application/octet-stream"
+
+
+import re as _re
+_SUBDOMAIN_LABEL = _re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+
+MAX_DELEGATED_TOKEN_TTL = int(os.environ.get("MAX_DELEGATED_TOKEN_TTL", "86400"))
 
 
 def create_router(controller: ArtifactController, vector_engine: PgVectorSearchEngine = None, *, config: dict = None) -> APIRouter:
@@ -53,14 +81,35 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             # Non-admin cannot set extra_scopes — only admin (remix server) can
             extra_scopes = []
 
+        is_admin = "admin" in user_info.roles
+
+        def _parse_perm(p: str) -> UserPermission:
+            return {"a": UserPermission.admin, "r": UserPermission.read}.get(p, UserPermission.read_write)
+
         ws_perms = {}
         if workspace:
-            perm_str = body.get("permission", "rw" if "admin" in user_info.roles else "rw")
-            ws_perms[workspace] = UserPermission.admin if perm_str == "a" else (
-                UserPermission.read if perm_str == "r" else UserPermission.read_write
-            )
+            ws_perms[workspace] = _parse_perm(body.get("permission", "rw"))
         for ws, perm in permissions.items():
             ws_perms[ws] = UserPermission(perm)
+
+        if not is_admin:
+            # Delegated tokens are verified locally, so they outlive a revocation on the
+            # identity provider — keep them short.
+            expires_in = max(1, min(int(expires_in), MAX_DELEGATED_TOKEN_TTL))
+            # A non-admin may only delegate rights it already holds — never more, never "*".
+            rank = {UserPermission.read: 1, UserPermission.read_write: 2, UserPermission.admin: 3}
+            for ws, requested in list(ws_perms.items()):
+                held = user_info.get_permission(ws) if ws != "*" else None
+                if held is None:
+                    raise HTTPException(status_code=403, detail=f"No permission for workspace '{ws}'")
+                if rank[requested] > rank[held]:
+                    if ws == workspace and "permission" not in body:
+                        ws_perms[ws] = held  # default request: cap silently to what is held
+                    else:
+                        raise HTTPException(
+                            status_code=403,
+                            detail=f"Cannot grant '{requested.value}' on '{ws}' (you hold '{held.value}')",
+                        )
 
         scope = create_scope(
             workspaces=ws_perms,
@@ -70,12 +119,29 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         target_user = UserInfo(
             id=user_id,
             is_anonymous=False,
-            roles=["admin"] if "admin" in user_info.roles else [],
+            roles=["admin"] if is_admin else [],
             scope=scope,
             parent=user_info.id if user_id != user_info.id else None,
+            # Delegated tokens keep the caller's org/alias principals (non-admin only: an
+            # admin minting for another user must not leak its own identity).
+            orgs=[] if is_admin else list(user_info.orgs),
+            aliases=[] if is_admin else list(user_info.aliases),
         )
         token = generate_token(target_user, expires_in=expires_in)
         return {"token": token, "workspace": workspace, "user_id": user_id, "expires_in": expires_in}
+
+    @router.get("/auth/whoami")
+    async def whoami(user_info: UserInfo = Depends(get_current_user)):
+        """Show the identity and workspace rights your token resolves to."""
+        ws = (user_info.scope.workspaces if user_info.scope else {}) or {}
+        return {
+            "user_id": user_info.id,
+            "orgs": list(user_info.orgs or []),
+            "personal_workspace": user_info.get_workspace(),
+            "workspaces": {w: p.value for w, p in ws.items()},
+            "roles": list(user_info.roles or []),
+            "expires_at": user_info.expires_at,
+        }
 
     # ── Workspace artifacts ───────────────────────────────────────────────
 
@@ -348,7 +414,15 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             else:
                 raise HTTPException(status_code=400, detail="multipart/form-data request must include a file field")
         else:
-            data = await request.body()
+            # Stream with a running cap: a chunked body without Content-Length must not be
+            # buffered past the limit.
+            chunks, total = [], 0
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > _MAX_UPLOAD_SIZE:
+                    raise HTTPException(status_code=413, detail="File too large (max 200 MB); use multipart upload")
+                chunks.append(chunk)
+            data = b"".join(chunks)
         if len(data) > _MAX_UPLOAD_SIZE:
             raise HTTPException(status_code=413, detail="File too large (max 200 MB)")
         try:
@@ -381,11 +455,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
                 user_info, f"{workspace}/{alias}", workspace,
                 file_path, version=version, silent=silent,
             )
-            # Force download for HTML files — rendering must go through /view/
-            # which injects the bridge script and enforces content isolation.
-            if file_path.endswith((".html", ".htm")):
-                filename = file_path.rsplit("/", 1)[-1]
-                response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+            _harden_download(response, file_path)
             return response
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e))
@@ -460,9 +530,48 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
           - content_base_url: expected origin for Host verification
             (enables per-artifact subdomain isolation)
         """
+        # User HTML must never run on the API origin (it would share the origin of any web
+        # client of the API). With a content domain configured, bounce to the artifact's own
+        # subdomain {workspace}--{alias}<suffix>, which is its own browser origin.
+        content_suffix = os.environ.get("CONTENT_DOMAIN_SUFFIX", "")
+        if content_suffix and not getattr(request.state, "_subdomain_rewrite", False):
+            from fastapi.responses import RedirectResponse
+            if "--" in workspace or "--" in alias or not _SUBDOMAIN_LABEL.match(f"{workspace}--{alias}"):
+                raise HTTPException(status_code=404, detail="This artifact cannot be served as a site")
+            target = f"https://{workspace}--{alias}{content_suffix}/{file_path or ''}"
+            if request.url.query:
+                target += f"?{request.url.query}"
+            return RedirectResponse(target, status_code=307)
+        is_subdomain = getattr(request.state, "_subdomain_rewrite", False)
+        artifact_id = f"{workspace}/{alias}"
+        if is_subdomain:
+            if request.query_params.get("token"):
+                # Never leave a bearer token in the page URL: the site's own JS could read
+                # it. Exchange it for an HttpOnly cookie bound to THIS artifact, then strip it.
+                if user_info is None:
+                    raise HTTPException(status_code=401, detail="Invalid token")
+                try:
+                    await controller.check_access(user_info, artifact_id, workspace, "get_file")
+                except KeyError as e:
+                    raise HTTPException(status_code=404, detail=str(e))
+                except PermissionError as e:
+                    raise HTTPException(status_code=403, detail=str(e))
+                from urllib.parse import urlencode
+                from fastapi.responses import RedirectResponse
+                rest = [(k, v) for k, v in request.query_params.multi_items() if k != "token"]
+                target = f"/{file_path or ''}" + (f"?{urlencode(rest)}" if rest else "")
+                resp = RedirectResponse(target, status_code=303)
+                resp.set_cookie(
+                    VIEW_COOKIE, generate_token(user_info, expires_in=3600, view=artifact_id),
+                    max_age=3600, httponly=True, secure=True, samesite="lax", path="/",
+                )
+                return resp
+            if user_info is None and request.cookies.get(VIEW_COOKIE):
+                try:
+                    user_info = decode_token(request.cookies[VIEW_COOKIE], view_artifact=artifact_id)
+                except HTTPException:
+                    user_info = None
         try:
-            artifact_id = f"{workspace}/{alias}"
-
             # Check view_config via a lightweight config read (no auth required)
             view_config = await controller.get_view_config(artifact_id, workspace)
             if view_config is None or view_config == "disabled":
@@ -507,7 +616,6 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
                 # when serving from unique subdomains.
                 # Skip for subdomain-rewritten requests — the subdomain itself provides
                 # origin isolation (each artifact gets its own browser origin).
-                is_subdomain = getattr(request.state, "_subdomain_rewrite", False)
                 content_base_url = view_config.get("content_base_url")
                 if content_base_url and not is_subdomain:
                     # Extract expected host from URL (e.g., "https://x.artifacts.amun.ai" → "x.artifacts.amun.ai")
@@ -525,7 +633,9 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             else:
                 actual_path = file_path
 
-            # Serve the file via controller.get_file (public, no auth needed)
+            # Serve via controller.get_file — permission-checked exactly like hypha's /view
+            # (view_config is rendering config, NOT a publish switch: a public site is an
+            # artifact that grants "*" read; private sites need ?token=).
             return await controller.get_file(
                 user_info, artifact_id, workspace,
                 actual_path, version=version, silent=False,

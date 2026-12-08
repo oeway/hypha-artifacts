@@ -24,7 +24,7 @@ async def test_room_workspace_lifecycle(client: httpx.AsyncClient, admin_token: 
     room_headers = auth(room_token)
 
     # Create a dataset artifact — scope auto-set from token
-    resp = await client.post("/alice/artifacts", json={
+    resp = await client.post("/artifacts/alice", json={
         "alias": "training-data",
         "type": "dataset",
         "manifest": {
@@ -42,7 +42,7 @@ async def test_room_workspace_lifecycle(client: httpx.AsyncClient, admin_token: 
 
     # Upload files
     resp = await client.put(
-        "/alice/artifacts/training-data/files/data.csv",
+        "/files/alice/training-data/data.csv",
         content=b"col1,col2\n1,2\n3,4",
         headers={**room_headers, "Content-Type": "application/octet-stream"},
     )
@@ -50,7 +50,7 @@ async def test_room_workspace_lifecycle(client: httpx.AsyncClient, admin_token: 
 
     # Commit
     resp = await client.post(
-        "/alice/artifacts/training-data/commit",
+        "/artifacts/alice/training-data/commit",
         json={"message": "Upload training data"},
         headers=room_headers,
     )
@@ -58,7 +58,7 @@ async def test_room_workspace_lifecycle(client: httpx.AsyncClient, admin_token: 
 
     # Read artifact
     resp = await client.get(
-        "/alice/artifacts/training-data",
+        "/artifacts/alice/training-data",
         headers=room_headers,
     )
     assert resp.status_code == 200
@@ -66,7 +66,7 @@ async def test_room_workspace_lifecycle(client: httpx.AsyncClient, admin_token: 
 
     # List files
     resp = await client.get(
-        "/alice/artifacts/training-data/files",
+        "/files/alice/training-data",
         headers=room_headers,
     )
     assert resp.status_code == 200
@@ -75,7 +75,7 @@ async def test_room_workspace_lifecycle(client: httpx.AsyncClient, admin_token: 
 
     # Download file
     resp = await client.get(
-        "/alice/artifacts/training-data/files/data.csv",
+        "/files/alice/training-data/data.csv",
         headers=room_headers,
         follow_redirects=True,
     )
@@ -94,7 +94,7 @@ async def test_room_workspace_lifecycle(client: httpx.AsyncClient, admin_token: 
 
     # Delete
     resp = await client.delete(
-        "/alice/artifacts/training-data",
+        "/artifacts/alice/training-data",
         headers=room_headers,
     )
     assert resp.status_code == 200
@@ -109,7 +109,7 @@ async def test_agent_personal_workspace(client: httpx.AsyncClient, admin_token: 
     agent_headers = auth(agent_token)
 
     # Create a memory artifact
-    resp = await client.post("/bob/artifacts", json={
+    resp = await client.post("/artifacts/bob", json={
         "alias": "memory",
         "type": "generic",
         "manifest": {"name": "Agent Memory", "description": "Persistent memory for assistant"},
@@ -119,7 +119,7 @@ async def test_agent_personal_workspace(client: httpx.AsyncClient, admin_token: 
 
     # Upload a config file
     resp = await client.put(
-        "/bob/artifacts/memory/files/config.json",
+        "/files/bob/memory/config.json",
         content=b'{"model": "claude", "temperature": 0.7}',
         headers={**agent_headers, "Content-Type": "application/octet-stream"},
     )
@@ -127,7 +127,7 @@ async def test_agent_personal_workspace(client: httpx.AsyncClient, admin_token: 
 
     # Read it back
     resp = await client.get(
-        "/bob/artifacts/memory/files/config.json",
+        "/files/bob/memory/config.json",
         headers=agent_headers,
         follow_redirects=True,
     )
@@ -135,7 +135,7 @@ async def test_agent_personal_workspace(client: httpx.AsyncClient, admin_token: 
 
     # Clean up
     resp = await client.delete(
-        "/bob/artifacts/memory",
+        "/artifacts/bob/memory",
         headers=agent_headers,
     )
     assert resp.status_code == 200
@@ -153,23 +153,23 @@ async def test_workspace_isolation(client: httpx.AsyncClient, admin_token: str):
     headers_b = auth(token_b)
 
     # Create artifact in scope alpha
-    resp = await client.post("/room-user/artifacts", json={
+    resp = await client.post("/artifacts/room-user", json={
         "alias": "secret-data",
         "manifest": {"name": "Secret"},
     }, headers=headers_a)
     assert resp.status_code == 200
 
     # user-b (scope beta) cannot see it
-    resp = await client.get("/room-user/artifacts/secret-data", headers=headers_b)
+    resp = await client.get("/artifacts/room-user/secret-data", headers=headers_b)
     assert resp.status_code == 403
 
     # scope beta has no artifacts
-    resp = await client.get("/room-user/artifacts", headers=headers_b)
+    resp = await client.get("/artifacts/room-user", headers=headers_b)
     assert resp.status_code == 200
     assert resp.json() == []
 
     # Clean up
-    await client.delete("/room-user/artifacts/secret-data", headers=headers_a)
+    await client.delete("/artifacts/room-user/secret-data", headers=headers_a)
 
 
 # ── Git + S3 artifact full cycle ─────────────────────────────────────────
@@ -179,7 +179,7 @@ async def test_git_artifact_full_cycle(client: httpx.AsyncClient, admin_token: s
     headers = {"Authorization": f"Bearer {admin_token}"}
 
     # Create git artifact
-    resp = await client.post("/integration-ws/artifacts", json={
+    resp = await client.post("/artifacts/integration-ws", json={
         "alias": "code-repo",
         "manifest": {"name": "Code Repository"},
         "config": {"storage": "git"},
@@ -188,18 +188,18 @@ async def test_git_artifact_full_cycle(client: httpx.AsyncClient, admin_token: s
 
     # Upload and commit initial files
     await client.put(
-        "/integration-ws/artifacts/code-repo/git/files/README.md",
+        "/artifacts/integration-ws/code-repo/git/files/README.md",
         files={"file": ("README.md", b"# Code Repo\nIntegration test", "text/plain")},
         headers=headers,
     )
     await client.put(
-        "/integration-ws/artifacts/code-repo/git/files/src/app.py",
+        "/artifacts/integration-ws/code-repo/git/files/src/app.py",
         files={"file": ("app.py", b"print('hello')", "text/plain")},
         headers=headers,
     )
 
     resp = await client.post(
-        "/integration-ws/artifacts/code-repo/git/commit",
+        "/artifacts/integration-ws/code-repo/git/commit",
         json={"message": "Initial commit"},
         headers=headers,
     )
@@ -208,7 +208,7 @@ async def test_git_artifact_full_cycle(client: httpx.AsyncClient, admin_token: s
 
     # Create feature branch
     resp = await client.post(
-        "/integration-ws/artifacts/code-repo/git/branches",
+        "/artifacts/integration-ws/code-repo/git/branches",
         json={"branch": "add-tests"},
         headers=headers,
     )
@@ -216,13 +216,13 @@ async def test_git_artifact_full_cycle(client: httpx.AsyncClient, admin_token: s
 
     # Add file on feature branch
     await client.put(
-        "/integration-ws/artifacts/code-repo/git/files/tests/test_app.py",
+        "/artifacts/integration-ws/code-repo/git/files/tests/test_app.py",
         files={"file": ("test_app.py", b"def test_hello(): pass", "text/plain")},
         params={"branch": "add-tests"},
         headers=headers,
     )
     resp = await client.post(
-        "/integration-ws/artifacts/code-repo/git/commit",
+        "/artifacts/integration-ws/code-repo/git/commit",
         json={"message": "Add tests", "branch": "add-tests"},
         headers=headers,
     )
@@ -230,7 +230,7 @@ async def test_git_artifact_full_cycle(client: httpx.AsyncClient, admin_token: s
 
     # Create PR
     resp = await client.post(
-        "/integration-ws/artifacts/code-repo/git/prs",
+        "/artifacts/integration-ws/code-repo/git/prs",
         json={"title": "Add test suite", "source_branch": "add-tests"},
         headers=headers,
     )
@@ -239,7 +239,7 @@ async def test_git_artifact_full_cycle(client: httpx.AsyncClient, admin_token: s
 
     # Merge PR
     resp = await client.post(
-        f"/integration-ws/artifacts/code-repo/git/prs/{pr_num}/merge",
+        f"/artifacts/integration-ws/code-repo/git/prs/{pr_num}/merge",
         json={"strategy": "auto", "delete_branch": True},
         headers=headers,
     )
@@ -248,7 +248,7 @@ async def test_git_artifact_full_cycle(client: httpx.AsyncClient, admin_token: s
 
     # Verify merged files exist on main
     resp = await client.get(
-        "/integration-ws/artifacts/code-repo/git/files",
+        "/artifacts/integration-ws/code-repo/git/files",
         headers=headers,
     )
     assert resp.status_code == 200
@@ -258,7 +258,7 @@ async def test_git_artifact_full_cycle(client: httpx.AsyncClient, admin_token: s
     assert "tests" in names
 
     # Clean up
-    await client.delete("/integration-ws/artifacts/code-repo", headers=headers)
+    await client.delete("/artifacts/integration-ws/code-repo", headers=headers)
 
 
 # ── Collection hierarchy ─────────────────────────────────────────────────
@@ -268,7 +268,7 @@ async def test_collection_with_children(client: httpx.AsyncClient, admin_token: 
     headers = {"Authorization": f"Bearer {admin_token}"}
 
     # Create parent collection
-    resp = await client.post("/coll-ws/artifacts", json={
+    resp = await client.post("/artifacts/coll-ws", json={
         "alias": "models",
         "type": "collection",
         "manifest": {"name": "Model Registry"},
@@ -277,7 +277,7 @@ async def test_collection_with_children(client: httpx.AsyncClient, admin_token: 
 
     # Create child artifacts
     for name in ["bert-base", "gpt2-small"]:
-        resp = await client.post("/coll-ws/artifacts", json={
+        resp = await client.post("/artifacts/coll-ws", json={
             "alias": name,
             "type": "model",
             "manifest": {"name": name.replace("-", " ").title()},
@@ -287,7 +287,7 @@ async def test_collection_with_children(client: httpx.AsyncClient, admin_token: 
 
     # List children
     resp = await client.get(
-        "/coll-ws/artifacts/models/children",
+        "/artifacts/coll-ws/models/children",
         headers=headers,
     )
     assert resp.status_code == 200
@@ -298,7 +298,7 @@ async def test_collection_with_children(client: httpx.AsyncClient, admin_token: 
 
     # Clean up (delete children first, then parent)
     for name in ["bert-base", "gpt2-small", "models"]:
-        await client.delete(f"/coll-ws/artifacts/{name}", headers=headers)
+        await client.delete(f"/artifacts/coll-ws/{name}", headers=headers)
 
 
 # ── Presigned URL flow ───────────────────────────────────────────────────
@@ -307,7 +307,7 @@ async def test_presigned_url_upload_download(client: httpx.AsyncClient, admin_to
     """Test presigned URL generation for direct S3 uploads."""
     headers = {"Authorization": f"Bearer {admin_token}"}
 
-    resp = await client.post("/presign-ws/artifacts", json={
+    resp = await client.post("/artifacts/presign-ws", json={
         "alias": "big-file",
         "manifest": {"name": "Large File Upload"},
         "stage": True,
@@ -316,7 +316,7 @@ async def test_presigned_url_upload_download(client: httpx.AsyncClient, admin_to
 
     # Get presigned upload URL
     resp = await client.post(
-        "/presign-ws/artifacts/big-file/presigned-url",
+        "/artifacts/presign-ws/big-file/presigned-url",
         json={"file_path": "model.bin", "method": "put_object"},
         headers=headers,
     )
@@ -325,5 +325,5 @@ async def test_presigned_url_upload_download(client: httpx.AsyncClient, admin_to
     assert "url" in data
 
     # Clean up
-    await client.post("/presign-ws/artifacts/big-file/discard", json={}, headers=headers)
-    await client.delete("/presign-ws/artifacts/big-file", headers=headers)
+    await client.post("/artifacts/presign-ws/big-file/discard", json={}, headers=headers)
+    await client.delete("/artifacts/presign-ws/big-file", headers=headers)

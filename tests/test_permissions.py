@@ -231,12 +231,12 @@ async def test_http_unauthorized_returns_401(client):
     # List may not require auth, but reading a specific artifact does
     token = make_token("auth-test-user", "auth-test-ws")
     await client.post(
-        "/api/auth-test-ws/artifacts",
+        "/artifacts/auth-test-ws",
         headers={"Authorization": f"Bearer {token}"},
         json={"alias": "auth-check", "manifest": {"name": "test"}},
     )
     # Try to read without token
-    resp = await client.get("/api/auth-test-ws/artifacts/auth-check")
+    resp = await client.get("/artifacts/auth-test-ws/auth-check")
     assert resp.status_code in (401, 403)
 
 
@@ -246,7 +246,7 @@ async def test_http_cross_workspace_denied(client, workspace):
 
     # Create artifact in restricted workspace
     resp = await client.post(
-        "/api/restricted-ws/artifacts",
+        "/artifacts/restricted-ws",
         headers={"Authorization": f"Bearer {token}"},
         json={"alias": "private", "manifest": {"name": "private"}},
     )
@@ -255,7 +255,7 @@ async def test_http_cross_workspace_denied(client, workspace):
     # Try to access with different workspace token
     other_token = make_token("other-user", "other-ws")
     resp = await client.get(
-        "/api/restricted-ws/artifacts/private",
+        "/artifacts/restricted-ws/private",
         headers={"Authorization": f"Bearer {other_token}"},
     )
     assert resp.status_code == 403
@@ -264,14 +264,14 @@ async def test_http_cross_workspace_denied(client, workspace):
 async def test_http_admin_token_full_access(client, admin_token, workspace):
     """Admin token should have full access to any workspace."""
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         headers={"Authorization": f"Bearer {admin_token}"},
         json={"alias": "admin-created", "manifest": {"name": "by-admin"}},
     )
     assert resp.status_code == 200
 
     resp = await client.get(
-        f"/api/{workspace}/artifacts/admin-created",
+        f"/artifacts/{workspace}/admin-created",
         headers={"Authorization": f"Bearer {admin_token}"},
     )
     assert resp.status_code == 200

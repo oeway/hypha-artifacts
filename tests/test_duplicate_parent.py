@@ -16,7 +16,7 @@ async def test_duplicate_basic(client: httpx.AsyncClient, headers: dict):
     """Duplicate an artifact — manifest, config, and files should be copied."""
     # Create source with files
     resp = await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={
             "alias": "dup-source",
             "manifest": {"name": "Source", "version": "1.0"},
@@ -30,26 +30,26 @@ async def test_duplicate_basic(client: httpx.AsyncClient, headers: dict):
 
     # Upload files
     await client.put(
-        f"/api/{WS}/artifacts/dup-source/files/data.txt",
+        f"/files/{WS}/dup-source/data.txt",
         content=b"hello world",
         headers=headers,
     )
     await client.put(
-        f"/api/{WS}/artifacts/dup-source/files/nested/deep.txt",
+        f"/files/{WS}/dup-source/nested/deep.txt",
         content=b"nested content",
         headers=headers,
     )
 
     # Commit source
     resp = await client.post(
-        f"/api/{WS}/artifacts/dup-source/commit",
+        f"/artifacts/{WS}/dup-source/commit",
         headers=headers,
     )
     assert resp.status_code == 200
 
     # Duplicate
     resp = await client.post(
-        f"/api/{WS}/artifacts/dup-source/duplicate",
+        f"/artifacts/{WS}/dup-source/duplicate",
         json={"target_alias": "dup-copy"},
         headers=headers,
     )
@@ -60,7 +60,7 @@ async def test_duplicate_basic(client: httpx.AsyncClient, headers: dict):
 
     # Verify files were copied
     resp = await client.get(
-        f"/api/{WS}/artifacts/dup-copy/files",
+        f"/files/{WS}/dup-copy",
         headers=headers,
     )
     assert resp.status_code == 200
@@ -71,7 +71,7 @@ async def test_duplicate_basic(client: httpx.AsyncClient, headers: dict):
 
     # Verify file content
     resp = await client.get(
-        f"/api/{WS}/artifacts/dup-copy/files/data.txt",
+        f"/files/{WS}/dup-copy/data.txt",
         headers=headers,
     )
     assert resp.status_code == 200
@@ -81,7 +81,7 @@ async def test_duplicate_basic(client: httpx.AsyncClient, headers: dict):
 async def test_duplicate_no_secrets(client: httpx.AsyncClient, headers: dict):
     """Secrets should not be copied to the duplicate."""
     resp = await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={
             "alias": "dup-secret-src",
             "manifest": {"name": "Secret Source"},
@@ -92,14 +92,14 @@ async def test_duplicate_no_secrets(client: httpx.AsyncClient, headers: dict):
     assert resp.status_code == 200
 
     resp = await client.post(
-        f"/api/{WS}/artifacts/dup-secret-src/duplicate",
+        f"/artifacts/{WS}/dup-secret-src/duplicate",
         json={"target_alias": "dup-secret-copy"},
         headers=headers,
     )
     assert resp.status_code == 200
 
     resp = await client.get(
-        f"/api/{WS}/artifacts/dup-secret-copy/secrets",
+        f"/artifacts/{WS}/dup-secret-copy/secrets",
         headers=headers,
     )
     assert resp.status_code == 200
@@ -110,18 +110,18 @@ async def test_duplicate_no_secrets(client: httpx.AsyncClient, headers: dict):
 async def test_duplicate_to_parent_collection(client: httpx.AsyncClient, headers: dict):
     """Duplicate an artifact into a target collection."""
     await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={"alias": "dup-src2", "manifest": {"name": "Source2"}},
         headers=headers,
     )
     await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={"alias": "dup-target-coll", "manifest": {"name": "Target Coll"}, "type": "collection"},
         headers=headers,
     )
 
     resp = await client.post(
-        f"/api/{WS}/artifacts/dup-src2/duplicate",
+        f"/artifacts/{WS}/dup-src2/duplicate",
         json={
             "target_alias": "dup-in-coll",
             "target_parent_id": f"{WS}/dup-target-coll",
@@ -136,13 +136,13 @@ async def test_duplicate_to_parent_collection(client: httpx.AsyncClient, headers
 async def test_duplicate_staged(client: httpx.AsyncClient, headers: dict):
     """Duplicate with stage=True leaves the copy in staging mode."""
     await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={"alias": "dup-stage-src", "manifest": {"name": "Stage Src"}},
         headers=headers,
     )
 
     resp = await client.post(
-        f"/api/{WS}/artifacts/dup-stage-src/duplicate",
+        f"/artifacts/{WS}/dup-stage-src/duplicate",
         json={"target_alias": "dup-staged-copy", "stage": True},
         headers=headers,
     )
@@ -154,13 +154,13 @@ async def test_duplicate_staged(client: httpx.AsyncClient, headers: dict):
 async def test_duplicate_uncommitted_fails(client: httpx.AsyncClient, headers: dict):
     """Cannot duplicate an artifact that has never been committed."""
     await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={"alias": "dup-uncommitted", "manifest": {"name": "Uncommitted"}, "stage": True},
         headers=headers,
     )
 
     resp = await client.post(
-        f"/api/{WS}/artifacts/dup-uncommitted/duplicate",
+        f"/artifacts/{WS}/dup-uncommitted/duplicate",
         json={"target_alias": "dup-uncommitted-copy"},
         headers=headers,
     )
@@ -171,18 +171,18 @@ async def test_duplicate_uncommitted_fails(client: httpx.AsyncClient, headers: d
 async def test_duplicate_overwrite(client: httpx.AsyncClient, headers: dict):
     """Duplicate with overwrite=True replaces existing artifact."""
     await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={"alias": "dup-ow-src", "manifest": {"name": "OW Source", "v": "1"}},
         headers=headers,
     )
     await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={"alias": "dup-ow-target", "manifest": {"name": "Old Target"}},
         headers=headers,
     )
 
     resp = await client.post(
-        f"/api/{WS}/artifacts/dup-ow-src/duplicate",
+        f"/artifacts/{WS}/dup-ow-src/duplicate",
         json={"target_alias": "dup-ow-target", "overwrite": True},
         headers=headers,
     )
@@ -196,18 +196,18 @@ async def test_duplicate_overwrite(client: httpx.AsyncClient, headers: dict):
 async def test_set_parent_move(client: httpx.AsyncClient, headers: dict):
     """Move an artifact from one collection to another."""
     await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={"alias": "sp-coll-a", "manifest": {"name": "Coll A"}, "type": "collection"},
         headers=headers,
     )
     await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={"alias": "sp-coll-b", "manifest": {"name": "Coll B"}, "type": "collection"},
         headers=headers,
     )
 
     resp = await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={
             "alias": "sp-movable",
             "manifest": {"name": "Movable"},
@@ -219,7 +219,7 @@ async def test_set_parent_move(client: httpx.AsyncClient, headers: dict):
     assert resp.json()["parent_id"] == f"{WS}/sp-coll-a"
 
     resp = await client.put(
-        f"/api/{WS}/artifacts/sp-movable/parent",
+        f"/artifacts/{WS}/sp-movable/parent",
         json={"parent_id": f"{WS}/sp-coll-b"},
         headers=headers,
     )
@@ -227,7 +227,7 @@ async def test_set_parent_move(client: httpx.AsyncClient, headers: dict):
     assert resp.json()["parent_id"] == f"{WS}/sp-coll-b"
 
     resp = await client.get(
-        f"/api/{WS}/artifacts/sp-movable",
+        f"/artifacts/{WS}/sp-movable",
         headers=headers,
     )
     assert resp.json()["parent_id"] == f"{WS}/sp-coll-b"
@@ -236,12 +236,12 @@ async def test_set_parent_move(client: httpx.AsyncClient, headers: dict):
 async def test_set_parent_clear(client: httpx.AsyncClient, headers: dict):
     """Clear parent to make an artifact orphan."""
     await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={"alias": "sp-clear-coll", "manifest": {"name": "Clear Coll"}, "type": "collection"},
         headers=headers,
     )
     await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={
             "alias": "sp-orphan-me",
             "manifest": {"name": "Orphan Me"},
@@ -251,7 +251,7 @@ async def test_set_parent_clear(client: httpx.AsyncClient, headers: dict):
     )
 
     resp = await client.put(
-        f"/api/{WS}/artifacts/sp-orphan-me/parent",
+        f"/artifacts/{WS}/sp-orphan-me/parent",
         json={"parent_id": None},
         headers=headers,
     )
@@ -262,13 +262,13 @@ async def test_set_parent_clear(client: httpx.AsyncClient, headers: dict):
 async def test_set_parent_self_reference(client: httpx.AsyncClient, headers: dict):
     """Setting an artifact as its own parent should fail."""
     await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={"alias": "sp-self", "manifest": {"name": "Self Ref"}, "type": "collection"},
         headers=headers,
     )
 
     resp = await client.put(
-        f"/api/{WS}/artifacts/sp-self/parent",
+        f"/artifacts/{WS}/sp-self/parent",
         json={"parent_id": f"{WS}/sp-self"},
         headers=headers,
     )
@@ -279,12 +279,12 @@ async def test_set_parent_self_reference(client: httpx.AsyncClient, headers: dic
 async def test_set_parent_circular(client: httpx.AsyncClient, headers: dict):
     """Prevent circular parent dependencies."""
     await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={"alias": "sp-circ-a", "manifest": {"name": "A"}, "type": "collection"},
         headers=headers,
     )
     await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={
             "alias": "sp-circ-b",
             "manifest": {"name": "B"},
@@ -295,7 +295,7 @@ async def test_set_parent_circular(client: httpx.AsyncClient, headers: dict):
     )
 
     resp = await client.put(
-        f"/api/{WS}/artifacts/sp-circ-a/parent",
+        f"/artifacts/{WS}/sp-circ-a/parent",
         json={"parent_id": f"{WS}/sp-circ-b"},
         headers=headers,
     )
@@ -306,13 +306,13 @@ async def test_set_parent_circular(client: httpx.AsyncClient, headers: dict):
 async def test_set_parent_not_found(client: httpx.AsyncClient, headers: dict):
     """Setting parent to non-existent artifact should fail."""
     await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={"alias": "sp-nf-child", "manifest": {"name": "Child"}},
         headers=headers,
     )
 
     resp = await client.put(
-        f"/api/{WS}/artifacts/sp-nf-child/parent",
+        f"/artifacts/{WS}/sp-nf-child/parent",
         json={"parent_id": f"{WS}/nonexistent"},
         headers=headers,
     )
@@ -322,25 +322,25 @@ async def test_set_parent_not_found(client: httpx.AsyncClient, headers: dict):
 async def test_set_parent_marks_as_collection(client: httpx.AsyncClient, headers: dict):
     """Setting an artifact as parent should mark it as a collection."""
     await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={"alias": "sp-regular", "manifest": {"name": "Regular"}, "type": "dataset"},
         headers=headers,
     )
     await client.post(
-        f"/api/{WS}/artifacts",
+        f"/artifacts/{WS}",
         json={"alias": "sp-child-for-reg", "manifest": {"name": "Child"}},
         headers=headers,
     )
 
     resp = await client.put(
-        f"/api/{WS}/artifacts/sp-child-for-reg/parent",
+        f"/artifacts/{WS}/sp-child-for-reg/parent",
         json={"parent_id": f"{WS}/sp-regular"},
         headers=headers,
     )
     assert resp.status_code == 200
 
     resp = await client.get(
-        f"/api/{WS}/artifacts/sp-regular",
+        f"/artifacts/{WS}/sp-regular",
         headers=headers,
     )
     assert resp.json()["config"].get("is_collection") is True

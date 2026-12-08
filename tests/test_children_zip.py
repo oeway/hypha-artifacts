@@ -17,7 +17,7 @@ async def test_list_children_basic(client, admin_token, workspace):
 
     # Create parent collection
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "my-collection", "type": "collection", "manifest": {"name": "Test Collection"}},
         headers=headers,
     )
@@ -27,7 +27,7 @@ async def test_list_children_basic(client, admin_token, workspace):
     # Create children
     for i in range(3):
         resp = await client.post(
-            f"/api/{workspace}/artifacts",
+            f"/artifacts/{workspace}",
             json={
                 "alias": f"child-{i}",
                 "type": "dataset",
@@ -40,7 +40,7 @@ async def test_list_children_basic(client, admin_token, workspace):
 
     # List children
     resp = await client.get(
-        f"/api/{workspace}/artifacts/my-collection/children",
+        f"/artifacts/{workspace}/my-collection/children",
         headers=headers,
     )
     assert resp.status_code == 200
@@ -55,7 +55,7 @@ async def test_list_children_with_keywords(client, admin_token, workspace):
 
     # Create collection
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "kw-collection", "type": "collection", "manifest": {"name": "KW"}},
         headers=headers,
     )
@@ -66,7 +66,7 @@ async def test_list_children_with_keywords(client, admin_token, workspace):
                          ("beta-model", "text generation model"),
                          ("gamma-ds", "object detection dataset")]:
         await client.post(
-            f"/api/{workspace}/artifacts",
+            f"/artifacts/{workspace}",
             json={
                 "alias": alias,
                 "type": "dataset",
@@ -78,7 +78,7 @@ async def test_list_children_with_keywords(client, admin_token, workspace):
 
     # Search by keyword — keyword search uses manifest text matching
     resp = await client.get(
-        f"/api/{workspace}/artifacts/kw-collection/children",
+        f"/artifacts/{workspace}/kw-collection/children",
         params={"keywords": "dataset"},
         headers=headers,
     )
@@ -93,7 +93,7 @@ async def test_list_children_pagination(client, admin_token, workspace):
     headers = {"Authorization": f"Bearer {admin_token}"}
 
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "page-collection", "type": "collection", "manifest": {"name": "Paginated"}},
         headers=headers,
     )
@@ -101,7 +101,7 @@ async def test_list_children_pagination(client, admin_token, workspace):
 
     for i in range(5):
         await client.post(
-            f"/api/{workspace}/artifacts",
+            f"/artifacts/{workspace}",
             json={"alias": f"page-child-{i}", "type": "dataset", "parent_id": parent_id,
                   "manifest": {"name": f"Page {i}"}},
             headers=headers,
@@ -109,7 +109,7 @@ async def test_list_children_pagination(client, admin_token, workspace):
 
     # First page
     resp = await client.get(
-        f"/api/{workspace}/artifacts/page-collection/children",
+        f"/artifacts/{workspace}/page-collection/children",
         params={"offset": 0, "limit": 2},
         headers=headers,
     )
@@ -118,7 +118,7 @@ async def test_list_children_pagination(client, admin_token, workspace):
 
     # Second page
     resp = await client.get(
-        f"/api/{workspace}/artifacts/page-collection/children",
+        f"/artifacts/{workspace}/page-collection/children",
         params={"offset": 2, "limit": 2},
         headers=headers,
     )
@@ -132,13 +132,13 @@ async def test_list_children_empty_collection(client, admin_token, workspace):
     headers = {"Authorization": f"Bearer {admin_token}"}
 
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "empty-collection", "type": "collection", "manifest": {"name": "Empty"}},
         headers=headers,
     )
 
     resp = await client.get(
-        f"/api/{workspace}/artifacts/empty-collection/children",
+        f"/artifacts/{workspace}/empty-collection/children",
         headers=headers,
     )
     assert resp.status_code == 200
@@ -150,7 +150,7 @@ async def test_list_children_not_found(client, admin_token, workspace):
     """List children of non-existent collection returns empty list."""
     headers = {"Authorization": f"Bearer {admin_token}"}
     resp = await client.get(
-        f"/api/{workspace}/artifacts/nonexistent-collection/children",
+        f"/artifacts/{workspace}/nonexistent-collection/children",
         headers=headers,
     )
     # Non-existent parent returns empty list (graceful degradation)
@@ -167,7 +167,7 @@ async def test_zip_download_all_files(client, admin_token, workspace):
 
     # Create and stage artifact
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "zip-test", "type": "dataset", "stage": True, "manifest": {"name": "ZIP Test"}},
         headers=headers,
     )
@@ -176,7 +176,7 @@ async def test_zip_download_all_files(client, admin_token, workspace):
     # Upload files
     for name, content in [("file1.txt", b"Hello World"), ("file2.txt", b"Goodbye World")]:
         resp = await client.put(
-            f"/api/{workspace}/artifacts/zip-test/files/{name}",
+            f"/files/{workspace}/zip-test/{name}",
             content=content,
             headers=headers,
         )
@@ -184,14 +184,14 @@ async def test_zip_download_all_files(client, admin_token, workspace):
 
     # Commit
     resp = await client.post(
-        f"/api/{workspace}/artifacts/zip-test/commit",
+        f"/artifacts/{workspace}/zip-test/commit",
         headers=headers,
     )
     assert resp.status_code == 200
 
     # Download ZIP
     resp = await client.get(
-        f"/api/{workspace}/artifacts/zip-test/zip",
+        f"/artifacts/{workspace}/zip-test/zip",
         headers=headers,
     )
     assert resp.status_code == 200
@@ -213,7 +213,7 @@ async def test_zip_download_specific_files(client, admin_token, workspace):
     headers = {"Authorization": f"Bearer {admin_token}"}
 
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "zip-select", "type": "dataset", "stage": True, "manifest": {"name": "ZIP Select"}},
         headers=headers,
     )
@@ -221,16 +221,16 @@ async def test_zip_download_specific_files(client, admin_token, workspace):
 
     for name, content in [("a.txt", b"AAA"), ("b.txt", b"BBB"), ("c.txt", b"CCC")]:
         await client.put(
-            f"/api/{workspace}/artifacts/zip-select/files/{name}",
+            f"/files/{workspace}/zip-select/{name}",
             content=content,
             headers=headers,
         )
 
-    await client.post(f"/api/{workspace}/artifacts/zip-select/commit", headers=headers)
+    await client.post(f"/artifacts/{workspace}/zip-select/commit", headers=headers)
 
     # Download only a.txt and c.txt
     resp = await client.get(
-        f"/api/{workspace}/artifacts/zip-select/zip",
+        f"/artifacts/{workspace}/zip-select/zip",
         params=[("file", "a.txt"), ("file", "c.txt")],
         headers=headers,
     )
@@ -249,23 +249,23 @@ async def test_zip_download_with_subdirectories(client, admin_token, workspace):
     headers = {"Authorization": f"Bearer {admin_token}"}
 
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "zip-nested", "type": "dataset", "stage": True, "manifest": {"name": "Nested"}},
         headers=headers,
     )
     assert resp.status_code == 200
 
     await client.put(
-        f"/api/{workspace}/artifacts/zip-nested/files/root.txt",
+        f"/files/{workspace}/zip-nested/root.txt",
         content=b"root", headers=headers,
     )
     await client.put(
-        f"/api/{workspace}/artifacts/zip-nested/files/sub/deep.txt",
+        f"/files/{workspace}/zip-nested/sub/deep.txt",
         content=b"deep", headers=headers,
     )
-    await client.post(f"/api/{workspace}/artifacts/zip-nested/commit", headers=headers)
+    await client.post(f"/artifacts/{workspace}/zip-nested/commit", headers=headers)
 
-    resp = await client.get(f"/api/{workspace}/artifacts/zip-nested/zip", headers=headers)
+    resp = await client.get(f"/artifacts/{workspace}/zip-nested/zip", headers=headers)
     assert resp.status_code == 200
     z = zipfile.ZipFile(io.BytesIO(resp.content))
     assert z.read("root.txt") == b"root"
@@ -278,12 +278,12 @@ async def test_zip_download_empty_artifact(client, admin_token, workspace):
     headers = {"Authorization": f"Bearer {admin_token}"}
 
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "zip-empty", "type": "dataset", "manifest": {"name": "Empty"}},
         headers=headers,
     )
 
-    resp = await client.get(f"/api/{workspace}/artifacts/zip-empty/zip", headers=headers)
+    resp = await client.get(f"/artifacts/{workspace}/zip-empty/zip", headers=headers)
     assert resp.status_code == 200
     z = zipfile.ZipFile(io.BytesIO(resp.content))
     assert z.namelist() == []
@@ -295,7 +295,7 @@ async def test_zip_download_binary_content(client, admin_token, workspace):
     headers = {"Authorization": f"Bearer {admin_token}"}
 
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "zip-binary", "type": "dataset", "stage": True, "manifest": {"name": "Binary"}},
         headers=headers,
     )
@@ -303,12 +303,12 @@ async def test_zip_download_binary_content(client, admin_token, workspace):
     # Create binary content
     binary_data = bytes(range(256)) * 10
     await client.put(
-        f"/api/{workspace}/artifacts/zip-binary/files/data.bin",
+        f"/files/{workspace}/zip-binary/data.bin",
         content=binary_data, headers=headers,
     )
-    await client.post(f"/api/{workspace}/artifacts/zip-binary/commit", headers=headers)
+    await client.post(f"/artifacts/{workspace}/zip-binary/commit", headers=headers)
 
-    resp = await client.get(f"/api/{workspace}/artifacts/zip-binary/zip", headers=headers)
+    resp = await client.get(f"/artifacts/{workspace}/zip-binary/zip", headers=headers)
     assert resp.status_code == 200
     z = zipfile.ZipFile(io.BytesIO(resp.content))
     assert z.read("data.bin") == binary_data
@@ -320,17 +320,17 @@ async def test_zip_content_length_header(client, admin_token, workspace):
     headers = {"Authorization": f"Bearer {admin_token}"}
 
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "zip-len", "type": "dataset", "stage": True, "manifest": {"name": "Len"}},
         headers=headers,
     )
     await client.put(
-        f"/api/{workspace}/artifacts/zip-len/files/test.txt",
+        f"/files/{workspace}/zip-len/test.txt",
         content=b"hello world", headers=headers,
     )
-    await client.post(f"/api/{workspace}/artifacts/zip-len/commit", headers=headers)
+    await client.post(f"/artifacts/{workspace}/zip-len/commit", headers=headers)
 
-    resp = await client.get(f"/api/{workspace}/artifacts/zip-len/zip", headers=headers)
+    resp = await client.get(f"/artifacts/{workspace}/zip-len/zip", headers=headers)
     assert resp.status_code == 200
     assert "content-length" in resp.headers
 
@@ -343,13 +343,13 @@ async def test_multipart_upload_start_endpoint(client, admin_token, workspace):
     headers = {"Authorization": f"Bearer {admin_token}"}
 
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "mp-test", "type": "dataset", "stage": True, "manifest": {"name": "MP Test"}},
         headers=headers,
     )
 
     resp = await client.post(
-        f"/api/{workspace}/artifacts/mp-test/multipart/start",
+        f"/artifacts/{workspace}/mp-test/multipart/start",
         json={"file_path": "large-file.bin"},
         headers=headers,
     )
@@ -364,14 +364,14 @@ async def test_multipart_upload_url_endpoint(client, admin_token, workspace):
     headers = {"Authorization": f"Bearer {admin_token}"}
 
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "mp-url-test", "type": "dataset", "stage": True, "manifest": {"name": "MP URL"}},
         headers=headers,
     )
 
     # Start upload
     resp = await client.post(
-        f"/api/{workspace}/artifacts/mp-url-test/multipart/start",
+        f"/artifacts/{workspace}/mp-url-test/multipart/start",
         json={"file_path": "large-file.bin"},
         headers=headers,
     )
@@ -379,7 +379,7 @@ async def test_multipart_upload_url_endpoint(client, admin_token, workspace):
 
     # Get upload URL for part 1
     resp = await client.post(
-        f"/api/{workspace}/artifacts/mp-url-test/multipart/url",
+        f"/artifacts/{workspace}/mp-url-test/multipart/url",
         json={"file_path": "large-file.bin", "upload_id": upload_id, "part_number": 1},
         headers=headers,
     )
@@ -396,21 +396,21 @@ async def test_staging_manifest_isolation(client, admin_token, workspace):
 
     # Create committed artifact with manifest
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "iso-test", "manifest": {"version": "1.0"}},
         headers=headers,
     )
 
     # Edit with staging — this creates a new staged version
     await client.put(
-        f"/api/{workspace}/artifacts/iso-test",
+        f"/artifacts/{workspace}/iso-test",
         json={"manifest": {"version": "2.0"}, "stage": True},
         headers=headers,
     )
 
     # Read without stage — should still see original manifest
     resp = await client.get(
-        f"/api/{workspace}/artifacts/iso-test",
+        f"/artifacts/{workspace}/iso-test",
         headers=headers,
     )
     data = resp.json()
@@ -419,7 +419,7 @@ async def test_staging_manifest_isolation(client, admin_token, workspace):
 
     # Read with stage — should see staged manifest
     resp = await client.get(
-        f"/api/{workspace}/artifacts/iso-test",
+        f"/artifacts/{workspace}/iso-test",
         params={"stage": "true"},
         headers=headers,
     )
@@ -433,19 +433,19 @@ async def test_edit_commits_when_stage_false(client, admin_token, workspace):
     headers = {"Authorization": f"Bearer {admin_token}"}
 
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "no-stage", "manifest": {"v": "1"}},
         headers=headers,
     )
 
     await client.put(
-        f"/api/{workspace}/artifacts/no-stage",
+        f"/artifacts/{workspace}/no-stage",
         json={"manifest": {"v": "2"}, "stage": False},
         headers=headers,
     )
 
     # Should see v2 without staging
-    resp = await client.get(f"/api/{workspace}/artifacts/no-stage", headers=headers)
+    resp = await client.get(f"/artifacts/{workspace}/no-stage", headers=headers)
     assert resp.json()["manifest"]["v"] == "2"
 
 
@@ -455,7 +455,7 @@ async def test_overwrite_collection_with_children_fails(client, admin_token, wor
     headers = {"Authorization": f"Bearer {admin_token}"}
 
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "ow-coll", "type": "collection", "manifest": {"name": "OW"}},
         headers=headers,
     )
@@ -464,7 +464,7 @@ async def test_overwrite_collection_with_children_fails(client, admin_token, wor
 
     # Add a child
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "ow-child", "parent_id": parent_id, "manifest": {"name": "Child"}},
         headers=headers,
     )
@@ -472,14 +472,14 @@ async def test_overwrite_collection_with_children_fails(client, admin_token, wor
 
     # Try to overwrite the collection — should fail or succeed but not destroy children
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "ow-coll", "type": "collection", "overwrite": True, "manifest": {"name": "OW v2"}},
         headers=headers,
     )
     # If the system allows overwrite, verify children still exist
     if resp.status_code == 200:
         children = await client.get(
-            f"/api/{workspace}/artifacts/ow-coll/children", headers=headers,
+            f"/artifacts/{workspace}/ow-coll/children", headers=headers,
         )
         assert len(children.json()) >= 1
     else:
@@ -497,7 +497,7 @@ async def test_readonly_user_cannot_upload(client, workspace, admin_token):
     # Create artifact as admin first
     admin_headers = {"Authorization": f"Bearer {admin_token}"}
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "perm-test", "type": "dataset", "stage": True, "manifest": {"name": "Perm"}},
         headers=admin_headers,
     )
@@ -513,7 +513,7 @@ async def test_readonly_user_cannot_upload(client, workspace, admin_token):
 
     # Try to upload as readonly
     resp = await client.put(
-        f"/api/{workspace}/artifacts/perm-test/files/test.txt",
+        f"/files/{workspace}/perm-test/test.txt",
         content=b"data",
         headers=headers,
     )
@@ -524,7 +524,7 @@ async def test_readonly_user_cannot_upload(client, workspace, admin_token):
 async def test_anonymous_cannot_create(client, workspace):
     """Anonymous/unauthenticated users cannot create artifacts."""
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         json={"alias": "anon-test", "manifest": {"name": "Anon"}},
     )
     # No auth header — should fail
@@ -538,13 +538,13 @@ async def test_cross_workspace_isolation(client, admin_token):
 
     # Create in workspace-a
     await client.post(
-        "/api/workspace-a/artifacts",
+        "/artifacts/workspace-a",
         json={"alias": "ws-item", "manifest": {"name": "WS Item"}},
         headers=headers,
     )
 
     # List in workspace-b should not show it
-    resp = await client.get("/api/workspace-b/artifacts", headers=headers)
+    resp = await client.get("/artifacts/workspace-b", headers=headers)
     assert resp.status_code == 200
     aliases = [a.get("alias") for a in resp.json()]
     assert "ws-item" not in aliases

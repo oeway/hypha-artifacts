@@ -16,6 +16,7 @@ from hypha_artifacts.s3 import S3Config, S3Controller
 from hypha_artifacts.artifact import ArtifactController
 from hypha_artifacts.pgvector import PgVectorSearchEngine
 from hypha_artifacts.routes import create_router
+from hypha_artifacts.mesh_auth import MeshAccessConfig, MeshAuthenticator, set_mesh_authenticator
 
 logger = logging.getLogger("hypha_artifacts")
 
@@ -60,6 +61,13 @@ class SubdomainRewriteMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    v = os.environ.get(name)
+    if v is None or v == "":
+        return default
+    return v.strip().lower() in ("1", "true", "yes", "on")
+
+
 def get_config():
     """Read configuration from environment variables."""
     return {
@@ -75,6 +83,11 @@ def get_config():
         "s3_prefix": os.environ.get("S3_PREFIX", "artifacts"),
         "admin_token": os.environ.get("ADMIN_TOKEN", ""),
         "jwt_secret": os.environ.get("JWT_SECRET", ""),
+        "s3_public_endpoint": os.environ.get("S3_PUBLIC_ENDPOINT", "") or None,
+        # false = shared with a hypha server: no DDL, no bucket creation
+        "manage_schema": _env_bool("ARTIFACT_DB_MANAGE_SCHEMA", True),
+        "enable_vectors": _env_bool("ENABLE_VECTORS", True),
+        "custom_s3_hosts": [h for h in os.environ.get("CUSTOM_S3_ENDPOINT_ALLOWLIST", "").split(",") if h.strip()],
         "port": int(os.environ.get("PORT", "8000")),
         "host": os.environ.get("HOST", "0.0.0.0"),
     }
@@ -91,7 +104,7 @@ def create_app(
 
     # Create database and S3 if not provided (for testing, they can be injected)
     if database is None:
-        database = Database(config["database_url"])
+        database = Database(config["database_url"], manage_schema=config.get("manage_schema", True))
     if s3_controller is None:
         s3_config = S3Config(
             endpoint_url=config["s3_endpoint"],
@@ -100,18 +113,37 @@ def create_app(
             region_name=config["s3_region"],
             bucket=config["s3_bucket"],
             prefix=config["s3_prefix"],
+            public_endpoint_url=config.get("s3_public_endpoint"),
         )
         s3_controller = S3Controller(s3_config)
 
-    controller = ArtifactController(database.session_factory, s3_controller)
-    vector_engine = PgVectorSearchEngine(database.engine)
+    controller = ArtifactController(
+        database.session_factory, s3_controller,
+        custom_s3_endpoint_allowlist=config.get("custom_s3_hosts"),
+    )
+    # Vectors create their own schema/tables — off when sharing a hypha DB.
+    # Hard-off when sharing a hypha DB: the engine uses hypha's own "vec" schema and its
+    # filter/order_by SQL is not yet hardened (see SECURITY notes) — never expose that on prod.
+    vectors_on = config.get("enable_vectors", True) and config.get("manage_schema", True)
+    vector_engine = PgVectorSearchEngine(database.engine) if vectors_on else None
+
+    mesh_config = MeshAccessConfig.from_env()
+    mesh = MeshAuthenticator(mesh_config) if mesh_config else None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         await database.init()
-        await s3_controller.ensure_bucket()
+        if config.get("manage_schema", True):
+            await s3_controller.ensure_bucket()
+        set_mesh_authenticator(mesh)
+        if mesh:
+            logger.info("hypha-mesh auth enabled: %s orgs=%s users=%d",
+                        mesh.config.auth_url, mesh.config.allowed_orgs, len(mesh.config.allowed_users))
         logger.info("Hypha Artifacts server started")
         yield
+        set_mesh_authenticator(None)
+        if mesh:
+            await mesh.aclose()
         await database.close()
 
     app = FastAPI(
@@ -140,7 +172,20 @@ def create_app(
         cors_kwargs["allow_origin_regex"] = rf"https://[a-z0-9][a-z0-9\-]*{escaped}"
     app.add_middleware(CORSMiddleware, **cors_kwargs)
 
-    # ── Global exception handler ─────────────────────────────────────────
+    # ── Exception handlers ───────────────────────────────────────────────
+    # Typed handlers run inside ExceptionMiddleware (clean 4xx, nothing re-raised).
+    @app.exception_handler(ValueError)
+    async def _value_error(request: Request, exc: ValueError):
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @app.exception_handler(PermissionError)
+    async def _permission_error(request: Request, exc: PermissionError):
+        return JSONResponse(status_code=403, content={"detail": str(exc)})
+
+    @app.exception_handler(KeyError)
+    async def _key_error(request: Request, exc: KeyError):
+        return JSONResponse(status_code=404, content={"detail": str(exc).strip("'\"")})
+
     @app.exception_handler(Exception)
     async def global_exception_handler(request: Request, exc: Exception):
         logger = logging.getLogger("hypha_artifacts")
@@ -151,7 +196,11 @@ def create_app(
             return JSONResponse(status_code=403, content={"error": str(exc)})
         if isinstance(exc, ValueError):
             return JSONResponse(status_code=400, content={"error": str(exc)})
-        return JSONResponse(status_code=500, content={"error": f"{type(exc).__name__}: {exc}"})
+        # Never echo internal exception text (SQL, hosts, paths) to clients.
+        import uuid as _uuid
+        error_id = _uuid.uuid4().hex[:12]
+        logger.error("error_id=%s", error_id)
+        return JSONResponse(status_code=500, content={"error": "Internal server error", "error_id": error_id})
 
     # Store references for lifecycle
     app.state.database = database
@@ -162,6 +211,29 @@ def create_app(
     # Mount routes at root (new URL format: /artifacts/{workspace}/...)
     router = create_router(controller, vector_engine)
     app.include_router(router)
+
+    def _base_url(request: Request) -> str:
+        configured = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
+        if configured:
+            return configured
+        proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+        return f"{proto}://{request.headers.get('host', request.url.netloc)}"
+
+    from fastapi.responses import PlainTextResponse
+    from hypha_artifacts.skill import render_reference, render_skill
+
+    @app.get("/SKILL.md", include_in_schema=False)
+    @app.get("/", include_in_schema=False)
+    async def skill_md(request: Request):
+        return PlainTextResponse(
+            render_skill(app, _base_url(request), mesh.config if mesh else None, content_domain_suffix),
+            media_type="text/markdown; charset=utf-8",
+        )
+
+    @app.get("/REFERENCE.md", include_in_schema=False)
+    async def reference_md(request: Request):
+        return PlainTextResponse(render_reference(app, _base_url(request)),
+                                 media_type="text/markdown; charset=utf-8")
 
     @app.get("/health")
     async def health():

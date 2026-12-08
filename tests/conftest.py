@@ -63,6 +63,15 @@ def _wait_for_port(port, host="127.0.0.1", timeout=30):
     raise TimeoutError(f"Port {port} not available after {timeout}s")
 
 
+def _minio_image_args():
+    """MinIO image + command. minio/minio is no longer pullable from Docker Hub;
+    set MINIO_IMAGE (e.g. bitnamilegacy/minio:latest, which starts the server itself)."""
+    image = os.environ.get("MINIO_IMAGE", "minio/minio:latest")
+    if "bitnami" in image:
+        return [image]
+    return [image, "server", "/data", "--console-address", ":9001"]
+
+
 @pytest.fixture(scope="session")
 def minio_server():
     """Start a MinIO container for tests."""
@@ -74,8 +83,7 @@ def minio_server():
         "-p", f"{MINIO_CONSOLE_PORT}:9001",
         "-e", f"MINIO_ROOT_USER={MINIO_ROOT_USER}",
         "-e", f"MINIO_ROOT_PASSWORD={MINIO_ROOT_PASSWORD}",
-        "minio/minio:latest",
-        "server", "/data", "--console-address", ":9001",
+        *_minio_image_args(),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:

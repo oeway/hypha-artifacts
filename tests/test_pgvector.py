@@ -242,7 +242,7 @@ async def test_multiple_dimensions(vector_engine):
 async def test_vector_http_create_collection(client, admin_token):
     """Create a vector collection via HTTP."""
     resp = await client.post(
-        "/api/vectors/collections",
+        "/vectors/collections",
         json={"collection_name": "http_col", "dimension": 32, "distance_metric": "cosine", "overwrite": True},
         headers=auth(admin_token),
     )
@@ -253,11 +253,11 @@ async def test_vector_http_create_collection(client, admin_token):
 async def test_vector_http_list_collections(client, admin_token):
     """List collections via HTTP."""
     await client.post(
-        "/api/vectors/collections",
+        "/vectors/collections",
         json={"collection_name": "list_http_col", "dimension": 32, "overwrite": True},
         headers=auth(admin_token),
     )
-    resp = await client.get("/api/vectors/collections", headers=auth(admin_token))
+    resp = await client.get("/vectors/collections", headers=auth(admin_token))
     assert resp.status_code == 200
     names = [c["name"] for c in resp.json()]
     assert "list_http_col" in names
@@ -267,7 +267,7 @@ async def test_vector_http_add_and_search(client, admin_token):
     """Add vectors and search via HTTP."""
     # Create collection
     await client.post(
-        "/api/vectors/collections",
+        "/vectors/collections",
         json={"collection_name": "search_http", "dimension": 16, "overwrite": True},
         headers=auth(admin_token),
     )
@@ -278,7 +278,7 @@ async def test_vector_http_add_and_search(client, admin_token):
         {"id": "h3", "vector": np.random.rand(16).tolist(), "manifest": {"cat": "a", "val": 30}},
     ]
     resp = await client.post(
-        "/api/vectors/collections/search_http/vectors",
+        "/vectors/collections/search_http/vectors",
         json={"vectors": vectors},
         headers=auth(admin_token),
     )
@@ -286,12 +286,12 @@ async def test_vector_http_add_and_search(client, admin_token):
     assert len(resp.json()["ids"]) == 3
 
     # Count
-    resp = await client.get("/api/vectors/collections/search_http/count", headers=auth(admin_token))
+    resp = await client.get("/vectors/collections/search_http/count", headers=auth(admin_token))
     assert resp.json()["count"] == 3
 
     # Similarity search
     resp = await client.post(
-        "/api/vectors/collections/search_http/search",
+        "/vectors/collections/search_http/search",
         json={"query_vector": np.random.rand(16).tolist(), "limit": 2},
         headers=auth(admin_token),
     )
@@ -302,7 +302,7 @@ async def test_vector_http_add_and_search(client, admin_token):
 
     # Filter search
     resp = await client.post(
-        "/api/vectors/collections/search_http/search",
+        "/vectors/collections/search_http/search",
         json={"filters": {"cat": "a"}, "limit": 10},
         headers=auth(admin_token),
     )
@@ -313,12 +313,12 @@ async def test_vector_http_add_and_search(client, admin_token):
 async def test_vector_http_get_and_list(client, admin_token):
     """Get single vector and list vectors via HTTP."""
     await client.post(
-        "/api/vectors/collections",
+        "/vectors/collections",
         json={"collection_name": "getlist_http", "dimension": 8, "overwrite": True},
         headers=auth(admin_token),
     )
     await client.post(
-        "/api/vectors/collections/getlist_http/vectors",
+        "/vectors/collections/getlist_http/vectors",
         json={"vectors": [
             {"id": "g1", "vector": np.random.rand(8).tolist(), "manifest": {"info": "first"}},
             {"id": "g2", "vector": np.random.rand(8).tolist(), "manifest": {"info": "second"}},
@@ -327,13 +327,13 @@ async def test_vector_http_get_and_list(client, admin_token):
     )
 
     # Get single vector
-    resp = await client.get("/api/vectors/collections/getlist_http/vectors/g1", headers=auth(admin_token))
+    resp = await client.get("/vectors/collections/getlist_http/vectors/g1", headers=auth(admin_token))
     assert resp.status_code == 200
     assert resp.json()["id"] == "g1"
 
     # List vectors
     resp = await client.get(
-        "/api/vectors/collections/getlist_http/vectors?limit=10",
+        "/vectors/collections/getlist_http/vectors?limit=10",
         headers=auth(admin_token),
     )
     assert resp.status_code == 200
@@ -343,12 +343,12 @@ async def test_vector_http_get_and_list(client, admin_token):
 async def test_vector_http_remove_and_delete(client, admin_token):
     """Remove vectors and delete collection via HTTP."""
     await client.post(
-        "/api/vectors/collections",
+        "/vectors/collections",
         json={"collection_name": "rmdel_http", "dimension": 8, "overwrite": True},
         headers=auth(admin_token),
     )
     await client.post(
-        "/api/vectors/collections/rmdel_http/vectors",
+        "/vectors/collections/rmdel_http/vectors",
         json={"vectors": [
             {"id": "d1", "vector": np.random.rand(8).tolist()},
             {"id": "d2", "vector": np.random.rand(8).tolist()},
@@ -359,16 +359,16 @@ async def test_vector_http_remove_and_delete(client, admin_token):
     # Remove one vector
     resp = await client.request(
         "DELETE",
-        "/api/vectors/collections/rmdel_http/vectors",
+        "/vectors/collections/rmdel_http/vectors",
         json={"ids": ["d1"]},
         headers=auth(admin_token),
     )
     assert resp.status_code == 200
 
     # Count should be 1
-    resp = await client.get("/api/vectors/collections/rmdel_http/count", headers=auth(admin_token))
+    resp = await client.get("/vectors/collections/rmdel_http/count", headers=auth(admin_token))
     assert resp.json()["count"] == 1
 
     # Delete collection
-    resp = await client.delete("/api/vectors/collections/rmdel_http", headers=auth(admin_token))
+    resp = await client.delete("/vectors/collections/rmdel_http", headers=auth(admin_token))
     assert resp.status_code == 200

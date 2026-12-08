@@ -294,7 +294,7 @@ async def test_http_commit_endpoint(client, user_token, workspace):
     """Test POST /{ws}/artifacts/{alias}/commit via HTTP."""
     # Create staged artifact
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         headers={"Authorization": f"Bearer {user_token}"},
         json={"alias": "http-commit", "manifest": {"name": "test"}, "stage": True},
     )
@@ -302,7 +302,7 @@ async def test_http_commit_endpoint(client, user_token, workspace):
 
     # Commit
     resp = await client.post(
-        f"/api/{workspace}/artifacts/http-commit/commit",
+        f"/artifacts/{workspace}/http-commit/commit",
         headers={"Authorization": f"Bearer {user_token}"},
         json={"version": "release-1", "comment": "HTTP commit test"},
     )
@@ -317,7 +317,7 @@ async def test_http_edit_stage_and_commit(client, user_token, workspace):
     """Test staging edit flow via HTTP — edit with stage, then commit."""
     # Create unstaged
     resp = await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         headers={"Authorization": f"Bearer {user_token}"},
         json={"alias": "http-edit-stage", "manifest": {"name": "v1"}, "stage": False},
     )
@@ -325,7 +325,7 @@ async def test_http_edit_stage_and_commit(client, user_token, workspace):
 
     # Edit with stage
     resp = await client.put(
-        f"/api/{workspace}/artifacts/http-edit-stage",
+        f"/artifacts/{workspace}/http-edit-stage",
         headers={"Authorization": f"Bearer {user_token}"},
         json={"manifest": {"name": "v1-staged"}, "stage": True},
     )
@@ -333,7 +333,7 @@ async def test_http_edit_stage_and_commit(client, user_token, workspace):
 
     # Read with stage=True should show staged manifest
     resp = await client.get(
-        f"/api/{workspace}/artifacts/http-edit-stage?stage=true",
+        f"/artifacts/{workspace}/http-edit-stage?stage=true",
         headers={"Authorization": f"Bearer {user_token}"},
     )
     assert resp.status_code == 200
@@ -341,7 +341,7 @@ async def test_http_edit_stage_and_commit(client, user_token, workspace):
 
     # Commit
     resp = await client.post(
-        f"/api/{workspace}/artifacts/http-edit-stage/commit",
+        f"/artifacts/{workspace}/http-edit-stage/commit",
         headers={"Authorization": f"Bearer {user_token}"},
     )
     assert resp.status_code == 200
@@ -355,13 +355,13 @@ async def test_http_commit_no_staging_returns_400(client, user_token, workspace)
     """Committing without staging returns error."""
     # Create unstaged
     await client.post(
-        f"/api/{workspace}/artifacts",
+        f"/artifacts/{workspace}",
         headers={"Authorization": f"Bearer {user_token}"},
         json={"alias": "no-stage-commit", "manifest": {"name": "test"}, "stage": False},
     )
 
     resp = await client.post(
-        f"/api/{workspace}/artifacts/no-stage-commit/commit",
+        f"/artifacts/{workspace}/no-stage-commit/commit",
         headers={"Authorization": f"Bearer {user_token}"},
     )
     assert resp.status_code == 400

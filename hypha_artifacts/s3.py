@@ -32,6 +32,11 @@ class S3Config(BaseModel):
     region_name: str = "us-east-1"
     bucket: str = "hypha-artifacts"
     prefix: str = "artifacts"
+    # Absolute key prefix that REPLACES "{workspace}/{prefix}" (hypha's per-artifact
+    # S3_PREFIX semantics: key = join(key_prefix, "{id}/v{n}/{path}")). None = default layout.
+    key_prefix: Optional[str] = None
+    # Host used to SIGN presigned URLs handed to clients (hypha's ENDPOINT_URL_PUBLIC).
+    public_endpoint_url: Optional[str] = None
 
 
 class S3Controller:
@@ -50,11 +55,16 @@ class S3Controller:
             region_name=config.region_name,
         )
 
-    def _get_client(self):
-        """Create an S3 client context manager."""
+    def _get_client(self, public: bool = False):
+        """Create an S3 client context manager.
+
+        public=True signs against the public endpoint (presigned URLs handed to clients):
+        SigV4 covers the Host header, so the URL must be signed for the host it is used on.
+        """
         return self._session.create_client(
             "s3",
-            endpoint_url=self.config.endpoint_url,
+            endpoint_url=(self.config.public_endpoint_url if public and self.config.public_endpoint_url
+                          else self.config.endpoint_url),
             aws_access_key_id=self.config.access_key_id,
             aws_secret_access_key=self.config.secret_access_key,
             region_name=self.config.region_name,
@@ -66,15 +76,26 @@ class S3Controller:
             ),
         )
 
+    def _base(self, workspace: str) -> str:
+        """Key prefix under which an artifact's id directory lives ('' or 'a/b/')."""
+        if self.config.key_prefix is not None:
+            base = self.config.key_prefix.strip("/")
+        else:
+            base = f"{workspace}/{self.config.prefix}"
+        return f"{base}/" if base else ""
+
     def _make_key(self, workspace: str, artifact_id: str, version_index: int, file_path: str) -> str:
-        """Build an S3 key for a file."""
-        prefix = self.config.prefix
-        return f"{workspace}/{prefix}/{artifact_id}/v{version_index}/{file_path}"
+        """Build an S3 key for a file (file_path validated here, so no caller can skip it)."""
+        self._validate_file_path(file_path, allow_empty=True)
+        return f"{self._base(workspace)}{artifact_id}/v{version_index}/{file_path}"
 
     def _make_artifact_prefix(self, workspace: str, artifact_id: str) -> str:
         """Build an S3 prefix for an artifact."""
-        prefix = self.config.prefix
-        return f"{workspace}/{prefix}/{artifact_id}/"
+        return f"{self._base(workspace)}{artifact_id}/"
+
+    def same_storage(self, other: "S3Controller") -> bool:
+        a, b = self.config, other.config
+        return (a.endpoint_url, a.bucket, a.access_key_id) == (b.endpoint_url, b.bucket, b.access_key_id)
 
     async def ensure_bucket(self):
         """Create bucket if it doesn't exist."""
@@ -118,14 +139,25 @@ class S3Controller:
         return {"path": file_path, "size": len(data)}
 
     @staticmethod
-    def _validate_file_path(file_path: str) -> None:
-        """Reject path traversal attempts in file paths."""
-        # Normalize and check for traversal
+    def _validate_file_path(file_path: str, allow_empty: bool = False) -> None:
+        """Reject traversal / absolute / control-char paths. Applied to EVERY key we build."""
+        if file_path == "" and allow_empty:
+            return
+        if not isinstance(file_path, str) or not file_path:
+            raise ValueError("Invalid file path: empty")
+        if len(file_path) > 1024:
+            raise ValueError("Invalid file path: too long")
+        if any(ord(c) < 32 or ord(c) == 127 for c in file_path):
+            raise ValueError("Invalid file path: control characters not allowed")
+        if file_path.startswith("/") or file_path.startswith("\\"):
+            raise ValueError("Invalid file path: absolute paths not allowed")
         parts = file_path.replace("\\", "/").split("/")
         if any(p in (".", "..") for p in parts):
-            raise ValueError(f"Invalid file path: path traversal not allowed")
-        if file_path.startswith("/"):
-            raise ValueError(f"Invalid file path: absolute paths not allowed")
+            raise ValueError("Invalid file path: path traversal not allowed")
+        # Interior empty segments ("a//b") would alias other keys; a trailing "/" (directory
+        # prefix) is allowed.
+        if any(p == "" for p in parts[:-1]):
+            raise ValueError("Invalid file path: empty path segment")
 
     async def get_file(
         self,
@@ -288,7 +320,7 @@ class S3Controller:
     ) -> str:
         """Generate a presigned URL for direct S3 access."""
         key = self._make_key(workspace, artifact_id, version_index, file_path)
-        async with self._get_client() as client:
+        async with self._get_client(public=True) as client:
             url = await client.generate_presigned_url(
                 method,
                 Params={"Bucket": self.config.bucket, "Key": key},
@@ -326,7 +358,7 @@ class S3Controller:
     ) -> str:
         """Generate a presigned URL for uploading a part."""
         key = self._make_key(workspace, artifact_id, version_index, file_path)
-        async with self._get_client() as client:
+        async with self._get_client(public=True) as client:
             url = await client.generate_presigned_url(
                 "upload_part",
                 Params={
@@ -395,6 +427,63 @@ class S3Controller:
                 "etag": resp.get("ETag", ""),
             }
 
+    # ── In-place staged edit backup (hypha #1041-compatible layout) ─────
+    # Pristine committed bytes are stashed at {prefix}/{id}/.stage_backup/{path} — the SAME
+    # location hypha uses, so either server can discard an edit the other one staged.
+
+    def _stage_backup_root(self, workspace: str, artifact_id: str) -> str:
+        return f"{self._make_artifact_prefix(workspace, artifact_id)}.stage_backup/"
+
+    async def backup_for_inplace_edit(self, workspace: str, artifact_id: str, version_index: int, path: str):
+        """Copy committed v{version_index}/{path} aside once per staging session."""
+        src = self._make_key(workspace, artifact_id, version_index, path)
+        dst = self._stage_backup_root(workspace, artifact_id) + path
+        async with self._get_client() as client:
+            try:
+                await client.head_object(Bucket=self.config.bucket, Key=dst)
+                return  # already backed up this session — keep the pristine copy
+            except ClientError:
+                pass
+            try:
+                await client.head_object(Bucket=self.config.bucket, Key=src)
+            except ClientError:
+                return  # new file: nothing committed to protect
+            try:
+                await client.copy_object(Bucket=self.config.bucket, Key=dst,
+                                         CopySource={"Bucket": self.config.bucket, "Key": src})
+            except ClientError as e:
+                logger.warning("stage backup of %s failed: %s", src, e)
+
+    async def restore_stage_backup(self, workspace: str, artifact_id: str, version_index: int) -> set:
+        root = self._stage_backup_root(workspace, artifact_id)
+        restored = set()
+        async with self._get_client() as client:
+            paginator = client.get_paginator("list_objects_v2")
+            async for page in paginator.paginate(Bucket=self.config.bucket, Prefix=root):
+                for obj in page.get("Contents", []):
+                    rel = obj["Key"][len(root):]
+                    try:
+                        await client.copy_object(
+                            Bucket=self.config.bucket,
+                            Key=self._make_key(workspace, artifact_id, version_index, rel),
+                            CopySource={"Bucket": self.config.bucket, "Key": obj["Key"]},
+                        )
+                        restored.add(rel)
+                    except (ClientError, ValueError) as e:
+                        logger.warning("stage restore of %s failed: %s", rel, e)
+        return restored
+
+    async def clear_stage_backup(self, workspace: str, artifact_id: str):
+        root = self._stage_backup_root(workspace, artifact_id)
+        async with self._get_client() as client:
+            paginator = client.get_paginator("list_objects_v2")
+            async for page in paginator.paginate(Bucket=self.config.bucket, Prefix=root):
+                for obj in page.get("Contents", []):
+                    try:
+                        await client.delete_object(Bucket=self.config.bucket, Key=obj["Key"])
+                    except ClientError as e:
+                        logger.warning("stage backup cleanup of %s failed: %s", obj["Key"], e)
+
     async def copy_artifact_files(
         self,
         source_workspace: str,
@@ -437,7 +526,7 @@ class S3Controller:
     ):
         """Save a JSON file directly (for version metadata)."""
         import json
-        key = f"{workspace}/{self.config.prefix}/{artifact_id}/{filename}"
+        key = f"{self._make_artifact_prefix(workspace, artifact_id)}{filename}"
         await self._async_client.put_object(
             bucket=self.config.bucket,
             key=key,
