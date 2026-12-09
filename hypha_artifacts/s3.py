@@ -8,6 +8,7 @@ Read operations, listing, presigned URLs, and multipart uploads continue to
 use aiobotocore (no known issues there).
 """
 
+import asyncio
 import logging
 import mimetypes
 from datetime import datetime
@@ -46,6 +47,41 @@ class S3Config(BaseModel):
     public_endpoint_url: Optional[str] = None
 
 
+def _parse_range(header: str, size: int):
+    """Single `bytes=a-b` / `bytes=a-` / `bytes=-n` range -> (start, end) inclusive, or None."""
+    import re as _re
+    m = _re.fullmatch(r"\s*bytes=(\d*)-(\d*)\s*", header or "")
+    if not m or (not m.group(1) and not m.group(2)) or size == 0:
+        return None
+    if m.group(1):
+        start = int(m.group(1))
+        end = int(m.group(2)) if m.group(2) else size - 1
+    else:
+        n = int(m.group(2))
+        start, end = max(0, size - n), size - 1
+    end = min(end, size - 1)
+    if start > end or start >= size:
+        return None
+    return start, end
+
+
+class _SharedClient:
+    """`async with ctl._get_client() as c:` without creating/closing a client each time."""
+
+    def __init__(self, ctl, public):
+        self._ctl, self._public = ctl, public
+
+    async def __aenter__(self):
+        return await self._ctl._shared_client(self._public)
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+MAX_SINGLE_COPY = 5 * 1024 ** 3      # S3 CopyObject limit
+COPY_PART = 1024 ** 3                # multipart-copy part size (1 GiB)
+
+
 class S3Controller:
     """Manages S3 operations for artifact file storage."""
 
@@ -63,11 +99,39 @@ class S3Controller:
         )
 
     def _get_client(self, public: bool = False):
-        """Create an S3 client context manager.
+        """Context manager yielding a SHARED, long-lived S3 client (one per endpoint flavour).
 
+        A new aiobotocore client per call costs ~9 ms (construction + fresh connection pool)
+        vs ~1 ms reused (measured); aiobotocore clients are safe for concurrent use.
         public=True signs against the public endpoint (presigned URLs handed to clients):
         SigV4 covers the Host header, so the URL must be signed for the host it is used on.
         """
+        return _SharedClient(self, public)
+
+    async def _shared_client(self, public: bool):
+        key = bool(public and self.config.public_endpoint_url)
+        if not hasattr(self, "_clients"):
+            self._clients = {}
+            self._client_lock = asyncio.Lock()
+        client = self._clients.get(key)
+        if client is not None:
+            return client[1]
+        async with self._client_lock:
+            if key not in self._clients:
+                cm = self._new_client(public)
+                self._clients[key] = (cm, await cm.__aenter__())
+        return self._clients[key][1]
+
+    async def close(self):
+        for cm, _ in list(getattr(self, "_clients", {}).values()):
+            try:
+                await cm.__aexit__(None, None, None)
+            except Exception:
+                pass
+        self._clients = {}
+        await self._async_client.close()
+
+    def _new_client(self, public: bool = False):
         return self._session.create_client(
             "s3",
             endpoint_url=(self.config.public_endpoint_url if public and self.config.public_endpoint_url
@@ -80,6 +144,8 @@ class S3Controller:
                 s3={"payload_signing_enabled": True},
                 connect_timeout=60,
                 read_timeout=300,
+                max_pool_connections=64,
+                retries={"max_attempts": 4, "mode": "standard"},
             ),
         )
 
@@ -174,6 +240,7 @@ class S3Controller:
         file_path: str,
         *,
         inject_head: Optional[str] = None,
+        range_header: Optional[str] = None,
     ) -> StreamingResponse:
         """Get a file from S3 as a streaming response.
 
@@ -223,16 +290,41 @@ class S3Controller:
 
             return StreamingResponse(stream_with_inject(), media_type=content_type)
 
-        async def stream():
-            async with self._get_client() as client:
-                resp = await client.get_object(
-                    Bucket=self.config.bucket,
-                    Key=key,
-                )
-                async for chunk in resp["Body"].iter_chunks(chunk_size=8192):
-                    yield chunk
+        size = int(head.get("ContentLength", 0))
+        headers = {"Accept-Ranges": "bytes"}
+        if head.get("ETag"):
+            headers["ETag"] = head["ETag"]
+        if head.get("LastModified"):
+            from datetime import timezone as _tz
+            from email.utils import format_datetime
+            # botocore returns dateutil's tzutc; usegmt needs the stdlib UTC tzinfo
+            headers["Last-Modified"] = format_datetime(head["LastModified"].astimezone(_tz.utc), usegmt=True)
+        status, rng = 200, None
+        if range_header:
+            rng = _parse_range(range_header, size)
+            if rng is None:
+                from fastapi.responses import Response
+                return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+            status = 206
+            headers["Content-Range"] = f"bytes {rng[0]}-{rng[1]}/{size}"
+            headers["Content-Length"] = str(rng[1] - rng[0] + 1)
+        else:
+            headers["Content-Length"] = str(size)
 
-        return StreamingResponse(stream(), media_type=content_type)
+        async def stream():
+            kwargs = {"Bucket": self.config.bucket, "Key": key}
+            if rng:
+                kwargs["Range"] = f"bytes={rng[0]}-{rng[1]}"
+            async with self._get_client() as client:
+                resp = await client.get_object(**kwargs)
+                body = resp["Body"]
+                try:
+                    async for chunk in body.iter_chunks(chunk_size=1024 * 1024):
+                        yield chunk
+                finally:
+                    body.close()
+
+        return StreamingResponse(stream(), status_code=status, media_type=content_type, headers=headers)
 
     async def get_file_info(
         self,
@@ -275,48 +367,102 @@ class S3Controller:
         artifact_id: str,
         version_index: int,
         prefix: str = "",
+        *,
+        delimiter: Optional[str] = None,
+        max_items: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        """List files in an artifact version."""
+        """List files in an artifact version.
+
+        delimiter="/" lists ONE directory level (sub-directories come back as
+        ``{"type": "directory"}`` entries) — what a browser needs for huge artifacts.
+        ``max_items`` stops paging once that many entries were collected (S3 returns keys in
+        lexicographic order, so the result is a stable prefix of the full listing).
+        """
+        if prefix:
+            self._validate_file_path(prefix.rstrip("/") or "x")
         base_key = self._make_key(workspace, artifact_id, version_index, prefix)
-        files = []
+        full_prefix = self._make_key(workspace, artifact_id, version_index, "")
+        files: List[Dict[str, Any]] = []
+        kwargs = {"Bucket": self.config.bucket, "Prefix": base_key}
+        if delimiter:
+            kwargs["Delimiter"] = delimiter
         async with self._get_client() as client:
             paginator = client.get_paginator("list_objects_v2")
-            async for page in paginator.paginate(
-                Bucket=self.config.bucket,
-                Prefix=base_key,
-            ):
+            async for page in paginator.paginate(**kwargs):
+                for cp in page.get("CommonPrefixes", []) or []:
+                    rel = cp["Prefix"][len(full_prefix):].rstrip("/")
+                    files.append({"path": rel, "name": rel.rsplit("/", 1)[-1], "type": "directory"})
                 for obj in page.get("Contents", []):
-                    # Strip the base prefix to get relative path
-                    full_prefix = self._make_key(workspace, artifact_id, version_index, "")
                     rel_path = obj["Key"][len(full_prefix):]
-                    files.append({
+                    if not rel_path or rel_path.endswith("/"):
+                        continue
+                    entry = {
                         "path": rel_path,
                         "size": obj["Size"],
                         "last_modified": obj["LastModified"].isoformat(),
-                    })
+                    }
+                    if delimiter:
+                        entry["name"] = rel_path.rsplit("/", 1)[-1]
+                        entry["type"] = "file"
+                    files.append(entry)
+                if max_items is not None and len(files) >= max_items:
+                    break
         return files
 
-    async def remove_artifact_files(self, workspace: str, artifact_id: str):
-        """Delete all files for an artifact.
-
-        Uses individual delete_object calls for GCS compatibility
-        (GCS S3-compatible API does not implement DeleteObjects).
-        """
+    async def remove_artifact_files(self, workspace: str, artifact_id: str) -> int:
+        """Delete all objects of an artifact: DeleteObjects in batches of 1000 (per-object
+        fallback for stores that lack it, e.g. GCS). Returns the number deleted."""
         prefix = self._make_artifact_prefix(workspace, artifact_id)
+        deleted = 0
         async with self._get_client() as client:
             paginator = client.get_paginator("list_objects_v2")
-            async for page in paginator.paginate(
-                Bucket=self.config.bucket,
-                Prefix=prefix,
-            ):
-                for obj in page.get("Contents", []):
+            async for page in paginator.paginate(Bucket=self.config.bucket, Prefix=prefix):
+                keys = [o["Key"] for o in page.get("Contents", [])]
+                for i in range(0, len(keys), 1000):
+                    batch = keys[i:i + 1000]
                     try:
-                        await client.delete_object(
+                        resp = await client.delete_objects(
                             Bucket=self.config.bucket,
-                            Key=obj["Key"],
+                            Delete={"Objects": [{"Key": k} for k in batch], "Quiet": True},
                         )
+                        errs = resp.get("Errors") or []
+                        for e in errs:
+                            logger.warning("delete %s failed: %s", e.get("Key"), e.get("Message"))
+                        deleted += len(batch) - len(errs)
                     except ClientError as e:
-                        logger.warning(f"Failed to delete {obj['Key']}: {e}")
+                        code = e.response.get("Error", {}).get("Code", "")
+                        if code not in ("NotImplemented", "MethodNotAllowed", "InvalidRequest"):
+                            raise
+                        for k in batch:
+                            await client.delete_object(Bucket=self.config.bucket, Key=k)
+                            deleted += 1
+        return deleted
+
+    async def _copy(self, client, src_key: str, dst_key: str, size: Optional[int] = None):
+        """Server-side copy of any size: CopyObject up to 5 GiB, multipart UploadPartCopy above."""
+        if size is None:
+            size = (await client.head_object(Bucket=self.config.bucket, Key=src_key))["ContentLength"]
+        source = {"Bucket": self.config.bucket, "Key": src_key}
+        if size <= MAX_SINGLE_COPY:
+            await client.copy_object(Bucket=self.config.bucket, Key=dst_key, CopySource=source)
+            return
+        up = await client.create_multipart_upload(Bucket=self.config.bucket, Key=dst_key)
+        try:
+            parts = []
+            for n, start in enumerate(range(0, size, COPY_PART), start=1):
+                end = min(start + COPY_PART, size) - 1
+                r = await client.upload_part_copy(
+                    Bucket=self.config.bucket, Key=dst_key, UploadId=up["UploadId"], PartNumber=n,
+                    CopySource=source, CopySourceRange=f"bytes={start}-{end}",
+                )
+                parts.append({"PartNumber": n, "ETag": r["CopyPartResult"]["ETag"]})
+            await client.complete_multipart_upload(
+                Bucket=self.config.bucket, Key=dst_key, UploadId=up["UploadId"],
+                MultipartUpload={"Parts": parts},
+            )
+        except BaseException:
+            await client.abort_multipart_upload(Bucket=self.config.bucket, Key=dst_key, UploadId=up["UploadId"])
+            raise
 
     async def generate_presigned_url(
         self,
@@ -408,6 +554,22 @@ class S3Controller:
             )
         return {"path": file_path, "etag": resp.get("ETag")}
 
+    async def list_multipart_parts(self, workspace, artifact_id, version_index, file_path, upload_id) -> list:
+        """Parts already uploaded (for resuming an interrupted upload)."""
+        key = self._make_key(workspace, artifact_id, version_index, file_path)
+        parts = []
+        async with self._get_client() as client:
+            paginator = client.get_paginator("list_parts")
+            async for page in paginator.paginate(Bucket=self.config.bucket, Key=key, UploadId=upload_id):
+                parts += [{"part_number": p["PartNumber"], "etag": p["ETag"], "size": p["Size"]}
+                          for p in page.get("Parts", [])]
+        return parts
+
+    async def abort_multipart_upload(self, workspace, artifact_id, version_index, file_path, upload_id):
+        key = self._make_key(workspace, artifact_id, version_index, file_path)
+        async with self._get_client() as client:
+            await client.abort_multipart_upload(Bucket=self.config.bucket, Key=key, UploadId=upload_id)
+
     async def stream_file(
         self,
         workspace: str,
@@ -419,8 +581,12 @@ class S3Controller:
         key = self._make_key(workspace, artifact_id, version_index, file_path)
         async with self._get_client() as client:
             resp = await client.get_object(Bucket=self.config.bucket, Key=key)
-            async for chunk in resp["Body"].iter_chunks(chunk_size=65536):
-                yield chunk
+            body = resp["Body"]
+            try:
+                async for chunk in body.iter_chunks(chunk_size=1024 * 1024):
+                    yield chunk
+            finally:
+                body.close()
 
     async def head_file(
         self,
@@ -457,14 +623,12 @@ class S3Controller:
             except ClientError:
                 pass
             try:
-                await client.head_object(Bucket=self.config.bucket, Key=src)
+                head = await client.head_object(Bucket=self.config.bucket, Key=src)
             except ClientError:
                 return  # new file: nothing committed to protect
-            try:
-                await client.copy_object(Bucket=self.config.bucket, Key=dst,
-                                         CopySource={"Bucket": self.config.bucket, "Key": src})
-            except ClientError as e:
-                logger.warning("stage backup of %s failed: %s", src, e)
+            # A failed backup must STOP the in-place write: otherwise discard could not restore
+            # the committed bytes (silent data loss). _copy handles objects > 5 GiB.
+            await self._copy(client, src, dst, head["ContentLength"])
 
     async def restore_stage_backup(self, workspace: str, artifact_id: str, version_index: int) -> set:
         root = self._stage_backup_root(workspace, artifact_id)
@@ -475,11 +639,8 @@ class S3Controller:
                 for obj in page.get("Contents", []):
                     rel = obj["Key"][len(root):]
                     try:
-                        await client.copy_object(
-                            Bucket=self.config.bucket,
-                            Key=self._make_key(workspace, artifact_id, version_index, rel),
-                            CopySource={"Bucket": self.config.bucket, "Key": obj["Key"]},
-                        )
+                        await self._copy(client, obj["Key"],
+                                         self._make_key(workspace, artifact_id, version_index, rel), obj["Size"])
                         restored.add(rel)
                     except (ClientError, ValueError) as e:
                         logger.warning("stage restore of %s failed: %s", rel, e)
@@ -521,11 +682,7 @@ class S3Controller:
                     target_key = self._make_key(
                         target_workspace, target_artifact_id, target_version_index, rel_path
                     )
-                    await client.copy_object(
-                        Bucket=self.config.bucket,
-                        CopySource={"Bucket": self.config.bucket, "Key": obj["Key"]},
-                        Key=target_key,
-                    )
+                    await self._copy(client, obj["Key"], target_key, obj["Size"])
                     file_count += 1
         return file_count
 

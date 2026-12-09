@@ -144,6 +144,9 @@ def create_app(
         set_mesh_authenticator(None)
         if mesh:
             await mesh.aclose()
+        await s3_controller.close()
+        for ctl in getattr(controller, "_custom_s3_cache", {}).values():
+            await ctl.close()
         await database.close()
 
     app = FastAPI(
@@ -181,6 +184,23 @@ def create_app(
     @app.exception_handler(PermissionError)
     async def _permission_error(request: Request, exc: PermissionError):
         return JSONResponse(status_code=403, content={"detail": str(exc)})
+
+    from botocore.exceptions import ClientError as _S3Error
+
+    @app.exception_handler(_S3Error)
+    async def _storage_error(request: Request, exc: _S3Error):
+        """Object-store errors -> meaningful statuses, without leaking bucket/key details."""
+        err = exc.response.get("Error", {}) if hasattr(exc, "response") else {}
+        code = str(err.get("Code", ""))
+        if code in ("NoSuchKey", "NoSuchUpload", "404", "NotFound"):
+            return JSONResponse(status_code=404, content={"detail": "Not found in storage"})
+        if code in ("InvalidPart", "InvalidPartOrder", "EntityTooSmall", "EntityTooLarge", "InvalidRange"):
+            return JSONResponse(status_code=400, content={"detail": f"Invalid request: {code}"})
+        if code in ("SlowDown", "ServiceUnavailable", "RequestTimeout"):
+            return JSONResponse(status_code=503, content={"detail": "Storage busy, retry shortly"},
+                                headers={"Retry-After": "5"})
+        logger.error("storage error on %s %s: %s", request.method, request.url.path, code)
+        return JSONResponse(status_code=502, content={"detail": "Storage error"})
 
     @app.exception_handler(KeyError)
     async def _key_error(request: Request, exc: KeyError):

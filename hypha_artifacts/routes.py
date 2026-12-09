@@ -1,5 +1,6 @@
 """FastAPI HTTP routes for artifact management."""
 
+import asyncio
 import os
 import json
 import logging
@@ -37,6 +38,7 @@ def _harden_download(response, file_path: str) -> None:
         response.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(filename)}"
         if ctype.startswith(("text/html", "application/xhtml", "image/svg", "text/xml", "application/xml", "text/javascript", "application/javascript")):
             response.headers["Content-Type"] = "application/octet-stream"
+
 
 
 MAX_FILTER_CHARS = 8192
@@ -80,8 +82,12 @@ async def _require_admin(user_info: UserInfo = Depends(get_current_user)):
         raise HTTPException(status_code=403, detail="Vector endpoints are operator-only")
 
 
+UPLOAD_QUEUE_TIMEOUT = 30.0
+
+
 def create_router(controller: ArtifactController, vector_engine: PgVectorSearchEngine = None, *, config: dict = None) -> APIRouter:
     router = APIRouter()
+    upload_slots = asyncio.Semaphore(int(os.environ.get("MAX_CONCURRENT_UPLOADS", "4")))
 
     # ── Auth endpoints ────────────────────────────────────────────────────
 
@@ -443,7 +449,20 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         stage: bool = False,
         user_info: UserInfo = Depends(get_current_user),
     ):
-        """Upload a file to an artifact (max 200 MB)."""
+        """Upload a file to an artifact (max 200 MB; use multipart for larger files)."""
+        # Proxied uploads buffer the body in RAM: at most N run at once per process (a burst
+        # QUEUES briefly; only a sustained overload gets 503) so it can never OOM the pod.
+        try:
+            await asyncio.wait_for(upload_slots.acquire(), timeout=UPLOAD_QUEUE_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=503, detail="Too many concurrent uploads through the API; "
+                                "retry shortly or use presigned/multipart upload", headers={"Retry-After": "5"})
+        try:
+            return await _upload_file_inner(workspace, alias, file_path, request, stage, user_info)
+        finally:
+            upload_slots.release()
+
+    async def _upload_file_inner(workspace, alias, file_path, request, stage, user_info):
         cl = request.headers.get("content-length")
         if cl and int(cl) > _MAX_UPLOAD_SIZE:
             raise HTTPException(status_code=413, detail="File too large (max 200 MB)")
@@ -465,13 +484,13 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         else:
             # Stream with a running cap: a chunked body without Content-Length must not be
             # buffered past the limit.
-            chunks, total = [], 0
+            # one growing buffer (a chunk list + join needed 2x the body in RAM)
+            buf = bytearray()
             async for chunk in request.stream():
-                total += len(chunk)
-                if total > _MAX_UPLOAD_SIZE:
+                if len(buf) + len(chunk) > _MAX_UPLOAD_SIZE:
                     raise HTTPException(status_code=413, detail="File too large (max 200 MB); use multipart upload")
-                chunks.append(chunk)
-            data = b"".join(chunks)
+                buf += chunk
+            data = buf
         if len(data) > _MAX_UPLOAD_SIZE:
             raise HTTPException(status_code=413, detail="File too large (max 200 MB)")
         try:
@@ -491,6 +510,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         file_path: str,
         version: Optional[str] = None,
         silent: bool = False,
+        request: Request = None,
         user_info: Optional[UserInfo] = Depends(get_optional_user),
     ):
         """Download a file from an artifact.
@@ -503,6 +523,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             response = await controller.get_file(
                 user_info, f"{workspace}/{alias}", workspace,
                 file_path, version=version, silent=silent,
+                range_header=request.headers.get("range") if request else None,
             )
             _harden_download(response, file_path)
             return response
@@ -541,14 +562,19 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         include_pending: bool = False,
         offset: int = 0,
         limit: int = 1000,
+        delimiter: Optional[str] = None,
         user_info: Optional[UserInfo] = Depends(get_optional_user),
     ):
-        """List files in an artifact."""
+        """List files in an artifact (recursive; `delimiter=/` lists one directory level)."""
+        if delimiter not in (None, "", "/"):
+            raise HTTPException(status_code=400, detail="delimiter must be '/'")
+        offset, limit = max(0, offset), max(1, min(limit, 10000))
         try:
             return await controller.list_files(
                 user_info, f"{workspace}/{alias}", workspace,
                 version=version, stage=stage, prefix=prefix,
                 include_pending=include_pending, offset=offset, limit=limit,
+                delimiter=delimiter or None,
             )
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e))
@@ -859,6 +885,12 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
 
     # ── Multipart upload endpoints ────────────────────────────────────────
 
+    def _need(body: dict, *keys):
+        missing = [k for k in keys if body.get(k) in (None, "")]
+        if missing:
+            raise HTTPException(status_code=400, detail=f"Missing field(s): {', '.join(missing)}")
+        return [body[k] for k in keys]
+
     @router.post("/artifacts/{workspace}/{alias}/multipart/start")
     async def start_multipart(
         workspace: str,
@@ -866,16 +898,16 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         request: Request,
         user_info: UserInfo = Depends(get_current_user),
     ):
-        """Start a multipart upload."""
+        """Start a multipart upload (for files > 200 MB; up to 10000 parts of ≤ 5 GiB).
+
+        Body: file_path; optional size (bytes) → a recommended part_size/part_count; optional
+        part_count → the first batch of presigned part URLs; optional expires_in (≤ 24 h)."""
         body = await request.json()
-        try:
-            return await controller.start_multipart_upload(
-                user_info, f"{workspace}/{alias}", workspace, body["file_path"],
-            )
-        except KeyError as e:
-            raise HTTPException(status_code=404, detail=str(e))
-        except PermissionError as e:
-            raise HTTPException(status_code=403, detail=str(e))
+        (file_path,) = _need(body, "file_path")
+        return await controller.start_multipart_upload(
+            user_info, f"{workspace}/{alias}", workspace, file_path,
+            size=body.get("size"), part_count=body.get("part_count"), expires_in=body.get("expires_in", 3600),
+        )
 
     @router.post("/artifacts/{workspace}/{alias}/multipart/url")
     async def get_multipart_url(
@@ -884,18 +916,58 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         request: Request,
         user_info: UserInfo = Depends(get_current_user),
     ):
-        """Get presigned URL for uploading a part."""
+        """Get a presigned URL for uploading one part."""
         body = await request.json()
-        try:
-            url = await controller.get_multipart_upload_url(
-                user_info, f"{workspace}/{alias}", workspace,
-                body["file_path"], body["upload_id"], body["part_number"],
-            )
-            return {"url": url}
-        except KeyError as e:
-            raise HTTPException(status_code=404, detail=str(e))
-        except PermissionError as e:
-            raise HTTPException(status_code=403, detail=str(e))
+        file_path, upload_id, part_number = _need(body, "file_path", "upload_id", "part_number")
+        url = await controller.get_multipart_upload_url(
+            user_info, f"{workspace}/{alias}", workspace, file_path, upload_id, part_number,
+            expires_in=body.get("expires_in", 3600),
+        )
+        return {"url": url}
+
+    @router.post("/artifacts/{workspace}/{alias}/multipart/urls")
+    async def get_multipart_urls(
+        workspace: str,
+        alias: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Get presigned URLs for many parts at once (≤ 1000 per call).
+
+        Body: file_path, upload_id, part_numbers (list) and optional expires_in (≤ 24 h)."""
+        body = await request.json()
+        file_path, upload_id, part_numbers = _need(body, "file_path", "upload_id", "part_numbers")
+        urls = await controller.get_multipart_upload_urls(
+            user_info, f"{workspace}/{alias}", workspace, file_path, upload_id, part_numbers,
+            body.get("expires_in", 3600),
+        )
+        return {"urls": urls}
+
+    @router.post("/artifacts/{workspace}/{alias}/multipart/parts")
+    async def list_multipart_parts(
+        workspace: str,
+        alias: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """List the parts already uploaded (resume an interrupted upload). Body: file_path, upload_id."""
+        body = await request.json()
+        file_path, upload_id = _need(body, "file_path", "upload_id")
+        return {"parts": await controller.list_multipart_parts(
+            user_info, f"{workspace}/{alias}", workspace, file_path, upload_id)}
+
+    @router.post("/artifacts/{workspace}/{alias}/multipart/abort")
+    async def abort_multipart(
+        workspace: str,
+        alias: str,
+        request: Request,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Abort a multipart upload and free its stored parts. Body: file_path, upload_id."""
+        body = await request.json()
+        file_path, upload_id = _need(body, "file_path", "upload_id")
+        return await controller.abort_multipart_upload(
+            user_info, f"{workspace}/{alias}", workspace, file_path, upload_id)
 
     @router.post("/artifacts/{workspace}/{alias}/multipart/complete")
     async def complete_multipart(
@@ -904,17 +976,12 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         request: Request,
         user_info: UserInfo = Depends(get_current_user),
     ):
-        """Complete a multipart upload."""
+        """Complete a multipart upload. Body: file_path, upload_id, parts [{part_number, etag}]."""
         body = await request.json()
-        try:
-            return await controller.complete_multipart_upload(
-                user_info, f"{workspace}/{alias}", workspace,
-                body["file_path"], body["upload_id"], body["parts"],
-            )
-        except KeyError as e:
-            raise HTTPException(status_code=404, detail=str(e))
-        except PermissionError as e:
-            raise HTTPException(status_code=403, detail=str(e))
+        file_path, upload_id, parts = _need(body, "file_path", "upload_id", "parts")
+        return await controller.complete_multipart_upload(
+            user_info, f"{workspace}/{alias}", workspace, file_path, upload_id, parts,
+        )
 
     # ── Search ────────────────────────────────────────────────────────────
 

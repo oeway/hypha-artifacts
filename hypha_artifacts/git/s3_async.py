@@ -195,7 +195,7 @@ class AsyncS3Client:
             session = await self._get_session()
             try:
                 async with session.request(method, url, data=body if body else None, headers=headers) as response:
-                    if response.status in (500, 502, 503, 504):
+                    if response.status in (499, 500, 502, 503, 504):  # 499: connection dropped mid-request
                         last_exc = Exception(f"S3 {method} {response.status}: {await response.text()}")
                         continue
                     if method == "GET" and response.status == 404:

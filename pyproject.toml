@@ -52,3 +52,9 @@ hypha-artifacts = "hypha_artifacts.main:main"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+[tool.coverage.run]
+# SQLAlchemy async runs on greenlets: without this coverage.py loses track after each
+# switch and under-reports (artifact.py read 65% instead of 88%).
+concurrency = ["greenlet", "thread"]
+source = ["hypha_artifacts"]

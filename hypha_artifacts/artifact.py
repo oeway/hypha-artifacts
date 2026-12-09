@@ -1,5 +1,6 @@
 """Artifact controller — CRUD, staging, versioning, permissions."""
 
+import asyncio
 import logging
 import math
 import re
@@ -58,6 +59,7 @@ class ArtifactModel(SQLModel, table=True):
 
 # config keys only an owner ("*" on the artifact/parent, or workspace admin) may change
 PROTECTED_CONFIG_KEYS = {"permissions", "scope", "storage"}
+MAX_ZIP_MEMBERS = 100000       # per zip download
 MAX_PARENT_DEPTH = 64          # max collection nesting
 MAX_DELETE_SUBTREE = 10000      # artifacts per delete call (bounded transaction)
 MAX_PRESIGN_EXPIRES = 3600 * 24  # presigned URLs are bearer capabilities: keep them short
@@ -268,7 +270,8 @@ class ArtifactController:
                 principals += [f"org:{o}" for o in (user_info.orgs or [])]
         return principals
 
-    def _visibility_condition(self, user_info: UserInfo, workspace: Optional[str] = None):
+    def _visibility_condition(self, user_info: UserInfo, workspace: Optional[str] = None,
+                              include_parent: bool = True):
         """SQL predicate: rows the caller may LIST. None = no restriction (all visible).
 
         Visible if the caller can read the row's workspace, or the row (or its parent)
@@ -287,11 +290,13 @@ class ArtifactController:
         if readable:
             ors.append(ArtifactModel.workspace.in_(readable))
         for principal in self._principals(user_info):
-            ors.append(text(
-                "(COALESCE(artifacts.config->'permissions'->>:vp, 'n') <> 'n' OR "
-                "COALESCE((SELECT pa.config->'permissions'->>:vp FROM artifacts pa "
-                "WHERE pa.id = artifacts.parent_id), 'n') <> 'n')"
-            ).bindparams(bindparam("vp", principal, unique=True)))
+            own = "COALESCE(artifacts.config->'permissions'->>:vp, 'n') <> 'n'"
+            if include_parent:
+                sql = (f"({own} OR COALESCE((SELECT pa.config->'permissions'->>:vp FROM artifacts pa "
+                       "WHERE pa.id = artifacts.parent_id), 'n') <> 'n')")
+            else:  # top-level rows have no parent: skip the per-row correlated subquery
+                sql = f"({own})"
+            ors.append(text(sql).bindparams(bindparam("vp", principal, unique=True)))
         return or_(*ors)
 
     def _draft_condition(self, user_info: UserInfo, workspace: Optional[str] = None):
@@ -355,7 +360,7 @@ class ArtifactController:
         return bool(artifact.versions) and isinstance(staging, dict) and staging.get("_intent") != "new_version"
 
     async def _staged_write_index(self, artifact, parent, file_path: str, record: bool = True,
-                                  size: Optional[int] = None) -> int:
+                                  size: Optional[int] = None, backup: bool = True) -> int:
         """Version index for a write; for staged artifacts records the file in staging and,
         for in-place edits, backs up the committed bytes first (so discard can restore)."""
         if not artifact.staging:
@@ -371,7 +376,7 @@ class ArtifactController:
             artifact.staging = staging
             flag_modified(artifact, "staging")
         index = get_version_index(artifact, "stage")
-        if self._is_inplace_staging(artifact):
+        if backup and self._is_inplace_staging(artifact):
             await self._s3_for(artifact, parent).backup_for_inplace_edit(
                 artifact.workspace, artifact.id, index, file_path)
         return index
@@ -463,19 +468,21 @@ class ArtifactController:
             return cond
         return ArtifactModel.id == artifact_id
 
-    async def _get_artifact(self, session: AsyncSession, artifact_id: str, scope: Optional[str] = None) -> ArtifactModel:
-        result = await session.execute(
-            select(ArtifactModel).where(self._artifact_id_cond(artifact_id, scope))
-            .order_by(ArtifactModel.last_modified.desc())
-            .limit(1)
-        )
+    async def _get_artifact(self, session: AsyncSession, artifact_id: str, scope: Optional[str] = None,
+                            for_update: bool = False) -> ArtifactModel:
+        q = (select(ArtifactModel).where(self._artifact_id_cond(artifact_id, scope))
+             .order_by(ArtifactModel.last_modified.desc()).limit(1))
+        if for_update:
+            # serialize read-modify-write of the staging JSON / counters across requests
+            q = q.with_for_update()
+        result = await session.execute(q)
         artifact = result.scalar_one_or_none()
         if not artifact:
             raise KeyError(f"Artifact '{artifact_id}' not found.")
         return artifact
 
-    async def _get_artifact_with_parent(self, session, artifact_id):
-        artifact = await self._get_artifact(session, artifact_id)
+    async def _get_artifact_with_parent(self, session, artifact_id, for_update: bool = False):
+        artifact = await self._get_artifact(session, artifact_id, for_update=for_update)
         parent = None
         if artifact.parent_id:
             result = await session.execute(
@@ -1107,14 +1114,24 @@ class ArtifactController:
                             f"Refusing to delete more than {MAX_DELETE_SUBTREE} artifacts in one call; "
                             "delete sub-collections first."
                         )
-                for node, node_parent in order:
-                    await self._s3_for(node, node_parent).remove_artifact_files(node.workspace, node.id)
+                # resolve storage while the rows are still loaded (custom S3 is inherited)
+                cleanup = [(self._s3_for(node, node_parent), node.workspace, node.id)
+                           for node, node_parent in order]
                 # deepest first so parent_id foreign keys stay valid until their children go
                 for node, _ in reversed(order):
                     await session.delete(node)
                     await session.flush()
         finally:
             await session.close()
+        # Files are removed only AFTER the rows are committed, outside the transaction:
+        # deleting thousands of objects can take minutes and must not hold locks/connections,
+        # and a rollback must never leave rows pointing at deleted files (the reverse — an
+        # orphaned object after a crash — is harmless and only costs storage).
+        for s3, ws, node_id in cleanup:
+            try:
+                await s3.remove_artifact_files(ws, node_id)
+            except Exception as e:
+                logger.error("artifact %s deleted but its files could not be removed: %s", node_id, e)
 
     # ── LIST ──────────────────────────────────────────────────────────────
 
@@ -1159,7 +1176,7 @@ class ArtifactController:
                     can_draft = self._has_permission(parent, grandparent, user_info, "edit")
                 else:
                     conditions.append(ArtifactModel.parent_id.is_(None))
-                    vis = self._visibility_condition(user_info, workspace)
+                    vis = self._visibility_condition(user_info, workspace, include_parent=False)
                     if vis is not None:
                         conditions.append(vis)
                     can_draft = False
@@ -1279,28 +1296,79 @@ class ArtifactController:
         *,
         stage: bool = False,
     ) -> Dict[str, Any]:
-        """Upload a file to an artifact."""
+        """Upload a file to an artifact.
+
+        Three steps so no DB connection is held during the (up to 200 MB) S3 upload:
+        1. short locked transaction: permission check + record the file in staging;
+        2. S3 I/O (in-place backup if needed, then the upload) with no DB connection held;
+        3. short locked transaction: file_count (+1 only for a genuinely new file).
+        A failed upload un-records the staging entry it added.
+        """
+        S3Controller._validate_file_path(file_path)
         artifact_id = self._resolve_artifact_id(artifact_id, workspace)
         session = await self._get_session()
         try:
             async with session.begin():
-                artifact, parent = await self._get_artifact_with_parent(session, artifact_id)
+                artifact, parent = await self._get_artifact_with_parent(session, artifact_id, for_update=True)
                 self._check_permission_or_raise(artifact, parent, user_info, "put_file")
-
                 if stage and not artifact.staging:
                     artifact.staging = {"files": [], "_intent": "new_version"}
-                version_index = await self._staged_write_index(artifact, parent, file_path, size=len(data))
+                was_staged = bool(artifact.staging) and any(
+                    f.get("path") == file_path and not f.get("_remove")
+                    for f in (convert_legacy_staging(artifact.staging) or {}).get("files", []))
+                inplace = bool(artifact.staging) and self._is_inplace_staging(artifact)
+                version_index = await self._staged_write_index(
+                    artifact, parent, file_path, size=len(data), backup=False)
                 session.add(artifact)
+        finally:
+            await session.close()
 
-                result = await self._s3_for(artifact, parent).put_file(
-                    artifact.workspace, artifact.id, version_index, file_path, data
-                )
+        s3 = self._s3_for(artifact, parent)
+        try:
+            try:
+                await s3.head_file(artifact.workspace, artifact.id, version_index, file_path)
+                existed = True
+            except ClientError:
+                existed = False
+            if inplace:
+                await s3.backup_for_inplace_edit(artifact.workspace, artifact.id, version_index, file_path)
+            result = await s3.put_file(artifact.workspace, artifact.id, version_index, file_path, data)
+        except BaseException:
+            if not was_staged:
+                await self._unrecord_staged(artifact.id, file_path)
+            raise
 
-                artifact.file_count = (artifact.file_count or 0) + 1
-                artifact.last_modified = int(time.time())
-                session.add(artifact)
+        session = await self._get_session()
+        try:
+            async with session.begin():
+                row = (await session.execute(
+                    select(ArtifactModel).where(ArtifactModel.id == artifact.id).with_for_update()
+                )).scalar_one_or_none()
+                if row is not None:
+                    if not existed:
+                        row.file_count = (row.file_count or 0) + 1
+                    row.last_modified = int(time.time())
+                    session.add(row)
+        finally:
+            await session.close()
+        return result
 
-                return result
+    async def _unrecord_staged(self, internal_id: str, file_path: str):
+        """Compensation for a failed upload: drop the staging entry it recorded."""
+        session = await self._get_session()
+        try:
+            async with session.begin():
+                row = (await session.execute(
+                    select(ArtifactModel).where(ArtifactModel.id == internal_id).with_for_update()
+                )).scalar_one_or_none()
+                if row is not None and row.staging:
+                    st = convert_legacy_staging(row.staging) or {}
+                    st["files"] = [f for f in st.get("files", []) if f.get("path") != file_path or f.get("_remove")]
+                    row.staging = st
+                    flag_modified(row, "staging")
+                    session.add(row)
+        except Exception as e:  # best effort; never mask the original upload error
+            logger.warning("could not un-record staged %s: %s", file_path, e)
         finally:
             await session.close()
 
@@ -1314,8 +1382,9 @@ class ArtifactController:
         version: Optional[str] = None,
         silent: bool = False,
         inject_head: Optional[str] = None,
+        range_header: Optional[str] = None,
     ):
-        """Get a file from an artifact. Returns StreamingResponse.
+        """Get a file from an artifact. Returns StreamingResponse (supports a single Range).
 
         Args:
             version: Version string (None=latest, named version, etc.)
@@ -1355,12 +1424,14 @@ class ArtifactController:
                         )
                         await session.execute(stmt)
 
-                return await self._s3_for(artifact, parent).get_file(
-                    artifact.workspace, artifact.id, version_index, file_path,
-                    inject_head=inject_head,
-                )
         finally:
             await session.close()
+        # S3 I/O happens AFTER the DB transaction is released: holding a pooled connection
+        # while talking to S3 starves the (shared) Postgres pool under load.
+        return await self._s3_for(artifact, parent).get_file(
+            artifact.workspace, artifact.id, version_index, file_path,
+            inject_head=inject_head, range_header=range_header,
+        )
 
     async def remove_file(
         self,
@@ -1449,6 +1520,7 @@ class ArtifactController:
         include_pending: bool = False,
         offset: int = 0,
         limit: int = 1000,
+        delimiter: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """List files in an artifact.
 
@@ -1457,6 +1529,8 @@ class ArtifactController:
             stage: If True, sets version="stage".
             prefix: Filter files by path prefix.
             include_pending: If True and staging, include pending (not yet uploaded) files.
+            delimiter: "/" lists one directory level (dirs as {"type": "directory"}) — use this
+                for artifacts with many files; it pages through S3 only as far as needed.
             offset: Pagination offset.
             limit: Pagination limit (max 10000).
         """
@@ -1475,60 +1549,66 @@ class ArtifactController:
                     self._check_permission_or_raise(artifact, parent, user_info or anonymous_user(), "edit")
 
                 version_index = get_version_index(artifact, version)
-
-                items = await self._s3_for(artifact, parent).list_files(
-                    artifact.workspace, artifact.id, version_index, prefix
-                )
-
-                # Handle staging mode: filter _remove markers and merge pending
-                if version == "stage" and artifact.staging is not None:
-                    staging = convert_legacy_staging(artifact.staging)
-                    staged_files = staging.get("files", [])
-
-                    # Collect paths marked for removal
-                    removed_paths = set()
-                    for f in staged_files:
-                        if f.get("_remove") and f.get("path", "").startswith(prefix):
-                            removed_paths.add(f["path"])
-
-                    # Filter out removed files from S3 listing
-                    if removed_paths:
-                        items = [item for item in items if item.get("path") not in removed_paths]
-
-                    # Merge download weights from staging
-                    staging_weights = {}
-                    for f in staged_files:
-                        if not f.get("_remove") and "download_weight" in f:
-                            staging_weights[f["path"]] = f["download_weight"]
-                    for item in items:
-                        fpath = item.get("path", "")
-                        if fpath in staging_weights:
-                            item["download_weight"] = staging_weights[fpath]
-
-                    # Include pending files (registered in staging but not yet in S3)
-                    if include_pending:
-                        existing_paths = {item.get("path") for item in items}
-                        for f in staged_files:
-                            if f.get("_remove"):
-                                continue
-                            fpath = f.get("path", "")
-                            if fpath.startswith(prefix) and fpath not in existing_paths:
-                                pending_item = {
-                                    "path": fpath,
-                                    "type": "file",
-                                    "size": f.get("size", 0),
-                                    "last_modified": None,
-                                    "pending": True,
-                                }
-                                if "download_weight" in f:
-                                    pending_item["download_weight"] = f["download_weight"]
-                                items.append(pending_item)
-
-                # Sort by path and apply pagination
-                items.sort(key=lambda x: x.get("path", ""))
-                return items[offset:offset + limit]
         finally:
             await session.close()
+
+        # S3 listing outside the DB transaction (can take seconds for huge artifacts)
+        staged_view = version == "stage" and artifact.staging is not None
+        items = await self._s3_for(artifact, parent).list_files(
+            artifact.workspace, artifact.id, version_index, prefix,
+            delimiter=delimiter,
+            # S3 returns keys sorted: stop once offset+limit entries are in hand (the staged
+            # view must see everything to apply removals/pending entries)
+            max_items=None if staged_view else offset + limit,
+        )
+
+        # Handle staging mode: filter _remove markers and merge pending
+        if version == "stage" and artifact.staging is not None:
+            staging = convert_legacy_staging(artifact.staging)
+            staged_files = staging.get("files", [])
+
+            # Collect paths marked for removal
+            removed_paths = set()
+            for f in staged_files:
+                if f.get("_remove") and f.get("path", "").startswith(prefix):
+                    removed_paths.add(f["path"])
+
+            # Filter out removed files from S3 listing
+            if removed_paths:
+                items = [item for item in items if item.get("path") not in removed_paths]
+
+            # Merge download weights from staging
+            staging_weights = {}
+            for f in staged_files:
+                if not f.get("_remove") and "download_weight" in f:
+                    staging_weights[f["path"]] = f["download_weight"]
+            for item in items:
+                fpath = item.get("path", "")
+                if fpath in staging_weights:
+                    item["download_weight"] = staging_weights[fpath]
+
+            # Include pending files (registered in staging but not yet in S3)
+            if include_pending:
+                existing_paths = {item.get("path") for item in items}
+                for f in staged_files:
+                    if f.get("_remove"):
+                        continue
+                    fpath = f.get("path", "")
+                    if fpath.startswith(prefix) and fpath not in existing_paths:
+                        pending_item = {
+                            "path": fpath,
+                            "type": "file",
+                            "size": f.get("size", 0),
+                            "last_modified": None,
+                            "pending": True,
+                        }
+                        if "download_weight" in f:
+                            pending_item["download_weight"] = f["download_weight"]
+                        items.append(pending_item)
+
+        # Sort by path and apply pagination
+        items.sort(key=lambda x: (x.get("type") != "directory", x.get("path", "")))
+        return items[offset:offset + limit]
 
     # ── PRESIGNED URL ─────────────────────────────────────────────────────
 
@@ -1574,29 +1654,74 @@ class ArtifactController:
 
     # ── MULTIPART UPLOAD ──────────────────────────────────────────────────
 
+    # Multipart: S3 allows ≤ 10000 parts of 5 MiB–5 GiB (last part may be smaller).
+    MAX_PARTS = 10000
+    MAX_URLS_PER_CALL = 1000
+
+    async def _multipart_ctx(self, user_info, artifact_id, workspace, file_path, *, start=False):
+        """Short transaction: permission + (on start) record the staged file. S3 work happens
+        after it is released."""
+        S3Controller._validate_file_path(file_path)
+        artifact_id = self._resolve_artifact_id(artifact_id, workspace)
+        session = await self._get_session()
+        try:
+            async with session.begin():
+                artifact, parent = await self._get_artifact_with_parent(session, artifact_id, for_update=start)
+                self._check_permission_or_raise(artifact, parent, user_info, "put_file")
+                inplace = bool(artifact.staging) and self._is_inplace_staging(artifact)
+                if start:
+                    version_index = await self._staged_write_index(artifact, parent, file_path, backup=False)
+                    session.add(artifact)
+                else:
+                    version_index = get_version_index(artifact, "stage" if artifact.staging else None)
+        finally:
+            await session.close()
+        return artifact, parent, version_index, inplace
+
+    @staticmethod
+    def recommend_part_size(size: Optional[int]) -> int:
+        mib = 1024 * 1024
+        if not size:
+            return 16 * mib
+        need = -(-int(size) // 9000)                    # leave headroom under 10k parts
+        return min(5 * 1024 * mib, max(8 * mib, -(-need // mib) * mib))
+
     async def start_multipart_upload(
         self,
         user_info: UserInfo,
         artifact_id: str,
         workspace: str,
         file_path: str,
+        *,
+        size: Optional[int] = None,
+        part_count: Optional[int] = None,
+        expires_in: int = 3600,
     ) -> Dict[str, Any]:
-        """Start a multipart upload."""
-        artifact_id = self._resolve_artifact_id(artifact_id, workspace)
-        session = await self._get_session()
-        try:
-            async with session.begin():
-                artifact, parent = await self._get_artifact_with_parent(session, artifact_id)
-                self._check_permission_or_raise(artifact, parent, user_info, "put_file")
-                version_index = await self._staged_write_index(artifact, parent, file_path)
-                session.add(artifact)
+        """Start a multipart upload. Returns upload_id, a recommended part_size for ``size``
+        and, if ``part_count`` is given, the first batch of presigned part URLs."""
+        artifact, parent, idx, inplace = await self._multipart_ctx(user_info, artifact_id, workspace, file_path,
+                                                                   start=True)
+        s3 = self._s3_for(artifact, parent)
+        if inplace:
+            await s3.backup_for_inplace_edit(artifact.workspace, artifact.id, idx, file_path)
+        upload_id = await s3.start_multipart_upload(artifact.workspace, artifact.id, idx, file_path)
+        part_size = self.recommend_part_size(size)
+        out = {"upload_id": upload_id, "file_path": file_path, "part_size": part_size}
+        if size:
+            out["part_count"] = max(1, -(-int(size) // part_size))
+        if part_count:
+            out["urls"] = await self._part_urls(s3, artifact, idx, file_path, upload_id,
+                                                list(range(1, min(int(part_count), self.MAX_URLS_PER_CALL) + 1)),
+                                                expires_in)
+        return out
 
-                upload_id = await self._s3_for(artifact, parent).start_multipart_upload(
-                    artifact.workspace, artifact.id, version_index, file_path
-                )
-                return {"upload_id": upload_id, "file_path": file_path}
-        finally:
-            await session.close()
+    async def _part_urls(self, s3, artifact, idx, file_path, upload_id, numbers, expires_in):
+        expires_in = max(60, min(int(expires_in), MAX_PRESIGN_EXPIRES))
+        bad = [n for n in numbers if not isinstance(n, int) or not 1 <= n <= self.MAX_PARTS]
+        if bad:
+            raise ValueError(f"part numbers must be integers in 1..{self.MAX_PARTS}")
+        return {str(n): await s3.generate_presigned_upload_part(
+            artifact.workspace, artifact.id, idx, file_path, upload_id, n, expires_in) for n in numbers}
 
     async def get_multipart_upload_url(
         self,
@@ -1606,22 +1731,33 @@ class ArtifactController:
         file_path: str,
         upload_id: str,
         part_number: int,
+        expires_in: int = 3600,
     ) -> str:
-        """Get presigned URL for uploading a part."""
-        artifact_id = self._resolve_artifact_id(artifact_id, workspace)
-        session = await self._get_session()
-        try:
-            async with session.begin():
-                artifact, parent = await self._get_artifact_with_parent(session, artifact_id)
-                self._check_permission_or_raise(artifact, parent, user_info, "put_file")
-                version_index = get_version_index(artifact, "stage" if artifact.staging else None)
+        """Presigned URL for one part."""
+        urls = await self.get_multipart_upload_urls(user_info, artifact_id, workspace, file_path, upload_id,
+                                                    [part_number], expires_in)
+        return urls[str(part_number)]
 
-                return await self._s3_for(artifact, parent).generate_presigned_upload_part(
-                    artifact.workspace, artifact.id, version_index,
-                    file_path, upload_id, part_number,
-                )
-        finally:
-            await session.close()
+    async def get_multipart_upload_urls(
+        self, user_info, artifact_id, workspace, file_path, upload_id, part_numbers, expires_in=3600,
+    ) -> Dict[str, str]:
+        """Presigned URLs for many parts in ONE call (≤ 1000)."""
+        if not isinstance(part_numbers, list) or not part_numbers or len(part_numbers) > self.MAX_URLS_PER_CALL:
+            raise ValueError(f"part_numbers must be a list of 1..{self.MAX_URLS_PER_CALL} part numbers")
+        artifact, parent, idx, _ = await self._multipart_ctx(user_info, artifact_id, workspace, file_path)
+        return await self._part_urls(self._s3_for(artifact, parent), artifact, idx, file_path, upload_id,
+                                     part_numbers, expires_in)
+
+    async def list_multipart_parts(self, user_info, artifact_id, workspace, file_path, upload_id) -> list:
+        artifact, parent, idx, _ = await self._multipart_ctx(user_info, artifact_id, workspace, file_path)
+        return await self._s3_for(artifact, parent).list_multipart_parts(
+            artifact.workspace, artifact.id, idx, file_path, upload_id)
+
+    async def abort_multipart_upload(self, user_info, artifact_id, workspace, file_path, upload_id):
+        artifact, parent, idx, _ = await self._multipart_ctx(user_info, artifact_id, workspace, file_path)
+        await self._s3_for(artifact, parent).abort_multipart_upload(
+            artifact.workspace, artifact.id, idx, file_path, upload_id)
+        return {"status": "aborted"}
 
     async def complete_multipart_upload(
         self,
@@ -1632,25 +1768,43 @@ class ArtifactController:
         upload_id: str,
         parts: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
-        """Complete a multipart upload."""
-        artifact_id = self._resolve_artifact_id(artifact_id, workspace)
+        """Complete a multipart upload (parts are validated and sorted)."""
+        if not isinstance(parts, list) or not parts or len(parts) > self.MAX_PARTS:
+            raise ValueError(f"parts must be a list of 1..{self.MAX_PARTS} entries")
+        try:
+            norm = sorted(({"part_number": int(p["part_number"]), "etag": str(p["etag"])} for p in parts),
+                          key=lambda p: p["part_number"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("each part needs an integer part_number and an etag")
+        nums = [p["part_number"] for p in norm]
+        if len(set(nums)) != len(nums) or nums[0] < 1 or nums[-1] > self.MAX_PARTS:
+            raise ValueError("part numbers must be unique and in 1..10000")
+        artifact, parent, idx, _ = await self._multipart_ctx(user_info, artifact_id, workspace, file_path)
+        s3 = self._s3_for(artifact, parent)
+        try:
+            await s3.head_file(artifact.workspace, artifact.id, idx, file_path)
+            existed = True
+        except ClientError:
+            existed = False
+        try:
+            result = await s3.complete_multipart_upload(artifact.workspace, artifact.id, idx, file_path,
+                                                        upload_id, norm)
+        except ClientError as e:
+            raise ValueError(f"Could not complete upload: {e.response.get('Error', {}).get('Message', 'invalid parts')}")
         session = await self._get_session()
         try:
             async with session.begin():
-                artifact, parent = await self._get_artifact_with_parent(session, artifact_id)
-                self._check_permission_or_raise(artifact, parent, user_info, "put_file")
-                version_index = get_version_index(artifact, "stage" if artifact.staging else None)
-
-                result = await self._s3_for(artifact, parent).complete_multipart_upload(
-                    artifact.workspace, artifact.id, version_index,
-                    file_path, upload_id, parts,
-                )
-                artifact.file_count = (artifact.file_count or 0) + 1
-                artifact.last_modified = int(time.time())
-                session.add(artifact)
-                return result
+                row = (await session.execute(
+                    select(ArtifactModel).where(ArtifactModel.id == artifact.id).with_for_update()
+                )).scalar_one_or_none()
+                if row is not None:
+                    if not existed:
+                        row.file_count = (row.file_count or 0) + 1
+                    row.last_modified = int(time.time())
+                    session.add(row)
         finally:
             await session.close()
+        return result
 
     # ── DISCARD ───────────────────────────────────────────────────────────
 
@@ -1847,16 +2001,25 @@ class ArtifactController:
                 # Get file list with sizes
                 if files is None:
                     s3_files = await zip_s3.list_files(
-                        workspace, artifact.id, version_index,
+                        artifact.workspace, artifact.id, version_index,
                     )
+                    if len(s3_files) > MAX_ZIP_MEMBERS:
+                        raise ValueError(
+                            f"Artifact has {len(s3_files)} files; zip downloads are limited to "
+                            f"{MAX_ZIP_MEMBERS}. Use ?file=… or download files directly."
+                        )
                     file_info = [(f["path"], f["size"]) for f in s3_files]
                 else:
-                    file_info = []
-                    for fp in files:
-                        head = await zip_s3.head_file(
-                            workspace, artifact.id, version_index, fp,
-                        )
-                        file_info.append((fp, head["size"]))
+                    sem = asyncio.Semaphore(32)
+
+                    async def _size(fp):
+                        async with sem:
+                            try:
+                                head = await zip_s3.head_file(artifact.workspace, artifact.id, version_index, fp)
+                            except ClientError:
+                                raise KeyError(f"File '{fp}' not found in '{artifact.workspace}/{artifact.alias}'.")
+                            return fp, head["size"]
+                    file_info = list(await asyncio.gather(*[_size(fp) for fp in dict.fromkeys(files)]))
 
                 # Calculate download weight
                 download_weights = config.get("download_weights", {})
@@ -1885,7 +2048,7 @@ class ArtifactController:
             await session.close()
 
         # Build the streaming ZIP generator
-        from stream_zip import async_stream_zip, NO_COMPRESSION_32
+        from stream_zip import async_stream_zip, NO_COMPRESSION_64
 
         async def member_files():
             modified_at = datetime.now()
@@ -1893,10 +2056,10 @@ class ArtifactController:
             for path, _size in file_info:
                 async def make_stream(p=path):
                     async for chunk in zip_s3.stream_file(
-                        workspace, artifact_id_val, version_index, p,
+                        artifact.workspace, artifact_id_val, version_index, p,
                     ):
                         yield chunk
-                yield (path, modified_at, mode, NO_COMPRESSION_32, make_stream())
+                yield (path, modified_at, mode, NO_COMPRESSION_64, make_stream())
 
         return async_stream_zip(member_files()), total_zip_size, alias
 
@@ -2792,25 +2955,49 @@ class ArtifactController:
             await session.close()
 
 
-def _calculate_zip_size(file_info):
-    """Exact ZIP size for Content-Length (NO_COMPRESSION_32 members, as streamed).
-
-    Measured with stream-zip itself rather than a hand-kept byte formula (the old formula
-    was 2 bytes/member short, which made uvicorn abort every zip download mid-stream):
-    for zip32 stored members the header/descriptor/central-directory overhead depends only
-    on the member name, so each member's overhead = len(zip of an EMPTY member with that
-    name) - end-of-central-directory, and the data adds exactly its size.
-    """
+def _zip_len(names) -> int:
     from datetime import datetime
     from stat import S_IFREG
-    from stream_zip import stream_zip, NO_COMPRESSION_32
-
-    eocd = sum(len(c) for c in stream_zip(()))
-    total = eocd
+    from stream_zip import stream_zip, NO_COMPRESSION_64
     now = datetime.now()
+    return sum(len(c) for c in stream_zip([(n, now, S_IFREG | 0o600, NO_COMPRESSION_64, (b"",)) for n in names]))
+
+
+_ZIP_OVERHEAD: dict = {}
+_ZIP_BASE: dict = {}
+
+
+def _zip_member_overhead(name: str) -> int:
+    """Bytes one ZIP64 stored member adds besides its data (local header, data descriptor,
+    central-directory entry). Depends only on the encoded name length — measured with
+    stream-zip itself as the DIFFERENCE between archives with and without the member (ZIP64
+    archives also carry a one-off end record + locator, which must not be counted per
+    member), memoised per length."""
+    raw = name.encode("utf-8")
+    key = (len(raw), raw.isascii())
+    v = _ZIP_OVERHEAD.get(key)
+    if v is None:
+        probe = ("a" * key[0]) if key[1] else name
+        v = _ZIP_OVERHEAD[key] = _zip_len(["r", probe]) - _zip_len(["r"])
+    return v
+
+
+def _zip_base(nonempty: bool) -> int:
+    """Archive-level bytes: end-of-central-directory (+ ZIP64 end record/locator if any member)."""
+    if nonempty not in _ZIP_BASE:
+        _ZIP_BASE[nonempty] = (_zip_len(["r"]) - _zip_member_overhead("s")) if nonempty else _zip_len([])
+    return _ZIP_BASE[nonempty]
+
+
+def _calculate_zip_size(file_info):
+    """Exact ZIP size for Content-Length (ZIP64 stored members, exactly as streamed).
+
+    ZIP64 (not zip32): members or archives over 4 GiB used to fail MID-STREAM, after a 200
+    and a Content-Length had been sent — a corrupt download. Overheads are measured with
+    stream-zip itself (never a hand-kept byte formula: that was once 2 bytes short per member
+    and uvicorn aborted every zip)."""
+    file_info = list(file_info)
+    total = _zip_base(bool(file_info))
     for path, size in file_info:
-        empty = sum(len(c) for c in stream_zip(
-            [(path, now, S_IFREG | 0o600, NO_COMPRESSION_32, (b"",))]
-        ))
-        total += (empty - eocd) + int(size)
+        total += _zip_member_overhead(path) + int(size)
     return total

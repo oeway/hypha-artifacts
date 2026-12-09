@@ -47,6 +47,10 @@ def _body_keys(route: APIRoute) -> List[str]:
     seen: Dict[str, None] = {}
     for k in _BODY_KEY.findall(src):
         seen.setdefault(k, None)
+    # required fields read via _need(body, "a", "b", …)
+    for call in re.findall(r"_need\(\s*body\s*,([^)]*)\)", src):
+        for k in re.findall(r"""["']([A-Za-z_][A-Za-z0-9_]*)["']""", call):
+            seen.setdefault(k, None)
     return list(seen)
 
 
@@ -214,34 +218,45 @@ curl -sX PUT "$B/files/$WS/my-dataset/raw/cells.tif?stage=true" -H "$H" --data-b
 curl -sX POST $B/artifacts/$WS/my-dataset/commit -H "$H" -H 'content-type: application/json' -d '{{"comment":"initial"}}'
 ```
 
-### Large files (> 200 MB): multipart straight to S3
+### Large files (> 200 MB, up to TBs): multipart straight to S3
 
 ```python
-import httpx, math, os
+import httpx, os
+from concurrent.futures import ThreadPoolExecutor
 B, H, WS, A = "{b}", {{"Authorization": f"Bearer {{os.environ['TOKEN']}}"}}, "aicell-lab", "my-dataset"
-path, part = "big.zarr.zip", 64 * 1024 * 1024
+path = "big.zarr.zip"; size = os.path.getsize(path)
 with httpx.Client(headers=H, timeout=600) as c:
-    up = c.post(f"{{B}}/artifacts/{{WS}}/{{A}}/multipart/start", json={{"file_path": path}}).json()
-    parts = []
-    with open(path, "rb") as f:
-        for n in range(1, math.ceil(os.path.getsize(path) / part) + 1):
-            url = c.post(f"{{B}}/artifacts/{{WS}}/{{A}}/multipart/url",
-                         json={{"file_path": path, "upload_id": up["upload_id"], "part_number": n}}).json()["url"]
-            r = httpx.put(url, content=f.read(part), timeout=600)   # direct to S3, no auth header
-            parts.append({{"part_number": n, "etag": r.headers["etag"]}})
+    st = c.post(f"{{B}}/artifacts/{{WS}}/{{A}}/multipart/start", json={{"file_path": path, "size": size}}).json()
+    uid, part, n = st["upload_id"], st["part_size"], st["part_count"]          # server picks part_size
+    urls = {{}}
+    for i in range(1, n + 1, 1000):                                            # ≤ 1000 URLs per call
+        urls |= c.post(f"{{B}}/artifacts/{{WS}}/{{A}}/multipart/urls", json={{"file_path": path, "upload_id": uid,
+                        "part_numbers": list(range(i, min(i + 1000, n + 1))), "expires_in": 86400}}).json()["urls"]
+    def put(k):                                                                # direct to S3, no auth header
+        with open(path, "rb") as f:
+            f.seek((k - 1) * part)
+            r = httpx.put(urls[str(k)], content=f.read(part), timeout=3600)
+        r.raise_for_status(); return {{"part_number": k, "etag": r.headers["etag"]}}
+    with ThreadPoolExecutor(8) as ex:
+        parts = list(ex.map(put, range(1, n + 1)))
     c.post(f"{{B}}/artifacts/{{WS}}/{{A}}/multipart/complete",
-           json={{"file_path": path, "upload_id": up["upload_id"], "parts": parts}}).raise_for_status()
+           json={{"file_path": path, "upload_id": uid, "parts": parts}}).raise_for_status()
 ```
 
-Upload parts in parallel for throughput; each part ≥ 5 MB except the last. A single presigned
-PUT also works: `POST /artifacts/{{workspace}}/{{alias}}/presigned-url` with
-`{{"file_path": "x", "method": "put_object"}}` (URLs live ≤ 24 h; only `get_object`/`put_object`).
+- Resume after an interruption: `POST /artifacts/{{workspace}}/{{alias}}/multipart/parts` with
+  `{{"file_path", "upload_id"}}` lists the parts already stored — upload only the missing ones.
+- Give up: `POST /artifacts/{{workspace}}/{{alias}}/multipart/abort` (frees the stored parts).
+- Limits: ≤ 10000 parts, 5 MiB–5 GiB each (last part may be smaller); part URLs live ≤ 24 h.
+- A single presigned PUT also works up to 5 GB: `POST /artifacts/{{workspace}}/{{alias}}/presigned-url` with
+  `{{"file_path": "x", "method": "put_object"}}` (only `get_object`/`put_object` are signed).
 
 ### Read, list, download
 
 ```bash
 curl -s $B/artifacts/$WS/my-dataset -H "$H"                       # metadata
 curl -s "$B/files/$WS/my-dataset?prefix=raw/" -H "$H"             # list files: recursive, [{{path,size,last_modified}}]
+curl -s "$B/files/$WS/my-dataset?delimiter=/&prefix=raw/&limit=1000&offset=0" -H "$H"   # ONE folder level (+dirs) — use for big artifacts
+curl -s "$B/files/$WS/my-dataset/raw/cells.tif" -H "$H" -H "Range: bytes=0-1048575" -o head.bin  # partial read (206)
 curl -sL $B/files/$WS/my-dataset/raw/cells.tif -H "$H" -o cells.tif
 curl -sL "$B/artifacts/$WS/my-dataset/zip" -H "$H" -o my-dataset.zip   # whole artifact (or ?file=a&file=b)
 curl -sX POST $B/artifacts/$WS/my-dataset/presigned-url -H "$H" -H 'content-type: application/json' \\
