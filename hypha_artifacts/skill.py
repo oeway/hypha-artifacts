@@ -255,7 +255,8 @@ with httpx.Client(headers=H, timeout=600) as c:
 ```bash
 curl -s $B/artifacts/$WS/my-dataset -H "$H"                       # metadata
 curl -s "$B/files/$WS/my-dataset?prefix=raw/" -H "$H"             # list files: recursive, [{{path,size,last_modified}}]
-curl -s "$B/files/$WS/my-dataset?delimiter=/&prefix=raw/&limit=1000&offset=0" -H "$H"   # ONE folder level (+dirs) — use for big artifacts
+curl -s "$B/files/$WS/my-dataset?delimiter=/&prefix=raw/&limit=1000&cursor=" -H "$H" -D -   # ONE folder level (+dirs);
+#   next page: repeat with cursor=<X-Next-Cursor response header> until the header is absent (constant cost per page)
 curl -s "$B/files/$WS/my-dataset/raw/cells.tif" -H "$H" -H "Range: bytes=0-1048575" -o head.bin  # partial read (206)
 curl -sL $B/files/$WS/my-dataset/raw/cells.tif -H "$H" -o cells.tif
 curl -sL "$B/artifacts/$WS/my-dataset/zip" -H "$H" -o my-dataset.zip   # whole artifact (or ?file=a&file=b)
@@ -325,7 +326,16 @@ curl -sX POST $B/auth/token -H "$H" -H 'content-type: application/json' \\
   -d '{{"workspace":"aicell-lab","permission":"r","expires_in":3600}}'
 ```
 
-You can only delegate rights you hold; tokens live ≤ 24 h. Use them for jobs that should only read.
+You can only delegate rights you hold (and never beyond your own expiry). Add `"name": "…"` to
+label the key. Every delegated key is revocable:
+
+```bash
+curl -s $B/auth/keys -H "$H"                                   # your active keys (id, name, access, expiry)
+curl -sX DELETE $B/auth/keys/<key_id> -H "$H"                  # revoke one (effective within ~30 s)
+curl -sX POST $B/auth/keys/revoke-all -H "$H"                  # revoke all
+```
+
+Agent keys cannot mint or manage keys themselves.
 
 ### Static sites
 

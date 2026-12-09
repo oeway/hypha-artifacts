@@ -46,6 +46,7 @@ export default function ConnectAgent({ session, onCustomize }) {
       const r = await mintToken({
         workspace: first[0], permission: first[1],
         permissions: Object.fromEntries(rest), expires_in: WEEK,
+        name: `Connect an agent · ${new Date().toLocaleString()}`,
       });
       const text = agentInstructions({
         origin: location.origin, token: r.token, grants,
@@ -72,8 +73,8 @@ export default function ConnectAgent({ session, onCustomize }) {
       <div className="connect-text">
         <h2>Connect an AI agent</h2>
         <p className="muted">
-          One paste gives your agent the URL, the API guide and its own key — {summary}, for 7 days.{" "}
-          <button className="link" onClick={onCustomize}>Customize access</button>
+          One paste gives your agent the URL, the API guide and its own key — {summary}, for 7 days.
+          Revoke it any time under <button className="link" onClick={onCustomize}>Agent access</button>.
         </p>
       </div>
       <div className="connect-actions">

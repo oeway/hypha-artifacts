@@ -553,10 +553,24 @@ async def test_view_root_directory_content_base_url_and_disable(client):
     "/view/" + "w" * 40 + "/" + "a" * 40 + "/",
 ])
 async def test_view_content_domain_label_validation(client, monkeypatch, path):
+    """Names that can't be a DNS label fall back to the a-<id> host; unknown ones are 404."""
     monkeypatch.setenv("CONTENT_DOMAIN_SUFFIX", ".art.test")
     r = await client.get(path, follow_redirects=False)
     assert r.status_code == 404, (path, r.status_code, r.headers.get("location"))
-    assert "cannot be served as a site" in r.text
+    assert "not found" in r.text.lower()
+
+
+async def test_view_non_dns_workspace_uses_id_host(client, monkeypatch, admin_token):
+    """Real hypha workspaces like ws-user-github|478667 can host sites via a-<id>."""
+    ws = "ws-user-github|478667"
+    r = await client.post(f"/artifacts/{ws}", json={"alias": "site", "manifest": {"n": 1}},
+                          headers={"Authorization": f"Bearer {admin_token}"})
+    assert r.status_code == 200, r.text
+    art_id = r.json()["_id"]
+    monkeypatch.setenv("CONTENT_DOMAIN_SUFFIX", ".art.test")
+    r = await client.get(f"/view/{ws}/site/index.html", follow_redirects=False)
+    assert r.status_code == 307
+    assert r.headers["location"] == f"https://a-{art_id.replace('-', '')}.art.test/index.html"
 
 
 async def test_view_content_domain_redirect(client, monkeypatch):
@@ -586,3 +600,19 @@ async def test_subdomain_middleware_rewrites(app, client, database, s3_controlle
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app2),
                                  base_url="https://plain.art.test") as c:
         assert (await c.get("/health")).json()["status"] == "ok"
+
+
+async def test_readiness_checks_db_and_storage(client, monkeypatch, app):
+    r = await client.get("/health/ready")
+    assert r.status_code == 200 and r.json() == {"ready": True, "database": "ok", "storage": "ok"}
+
+    class Down:
+        async def __aenter__(self):
+            raise ConnectionError("storage down")
+
+        async def __aexit__(self, *a):
+            return False
+    monkeypatch.setattr(app.state.s3_controller, "_get_client", lambda *a, **k: Down())
+    r = await client.get("/health/ready")
+    assert r.status_code == 503 and r.json()["storage"].startswith("fail") and r.json()["database"] == "ok"
+    assert (await client.get("/health")).status_code == 200  # liveness unaffected

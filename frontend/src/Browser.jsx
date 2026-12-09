@@ -95,7 +95,7 @@ export default function Browser({ session }) {
     }
     if (listing.truncated) {
       setNotice(`${id.split("/").pop()}: showing the first ${MAX_FOLDER_ENTRIES.toLocaleString()} entries. ` +
-        "Use the API with ?delimiter=/&offset= to page through the rest (see API guide).");
+        "Use the API with ?delimiter=/&cursor= to page through the rest (see API guide).");
     }
     return out;
   }, [artifactEntries]);

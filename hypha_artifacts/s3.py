@@ -409,6 +409,60 @@ class S3Controller:
                     break
         return files
 
+    async def list_page(
+        self,
+        workspace: str,
+        artifact_id: str,
+        version_index: int,
+        prefix: str = "",
+        *,
+        delimiter: Optional[str] = None,
+        limit: int = 1000,
+        start_after: Optional[str] = None,
+    ):
+        """ONE S3 request: up to ``limit`` entries after the relative key ``start_after``.
+
+        Returns (entries, next_start_after). The cursor is a key RELATIVE to the version
+        folder and is always applied together with the artifact's own prefix, so a forged
+        cursor can never reach other keys. Cost per page is constant at any depth (offset
+        paging re-lists everything before the offset).
+        """
+        if prefix:
+            self._validate_file_path(prefix.rstrip("/") or "x")
+        full_prefix = self._make_key(workspace, artifact_id, version_index, "")
+        kwargs = {"Bucket": self.config.bucket, "Prefix": full_prefix + prefix,
+                  "MaxKeys": max(1, min(int(limit), 1000))}
+        if delimiter:
+            kwargs["Delimiter"] = delimiter
+        if start_after:
+            # a cursor is a relative key we issued (optionally + "/\U0010FFFF" after a dir)
+            base = start_after[:-2] if start_after.endswith("/\U0010FFFF") else start_after
+            try:
+                self._validate_file_path(base)
+            except ValueError:
+                raise ValueError("Invalid cursor")
+            kwargs["StartAfter"] = full_prefix + start_after
+        async with self._get_client() as client:
+            page = await client.list_objects_v2(**kwargs)
+        entries = []
+        for cp in page.get("CommonPrefixes", []) or []:
+            rel = cp["Prefix"][len(full_prefix):].rstrip("/")
+            entries.append({"path": rel, "name": rel.rsplit("/", 1)[-1], "type": "directory"})
+        for obj in page.get("Contents", []):
+            rel = obj["Key"][len(full_prefix):]
+            if not rel or rel.endswith("/"):
+                continue
+            entries.append({"path": rel, "name": rel.rsplit("/", 1)[-1], "type": "file",
+                            "size": obj["Size"], "last_modified": obj["LastModified"].isoformat()})
+        # S3 merges keys and common prefixes in key order; keep that order for the client
+        entries.sort(key=lambda e: e["path"] + ("/" if e["type"] == "directory" else ""))
+        nxt = None
+        if page.get("IsTruncated") and entries:
+            last = entries[-1]
+            # after a directory, skip everything beneath it ("dir/" + highest code point)
+            nxt = last["path"] + ("/\U0010FFFF" if last["type"] == "directory" else "")
+        return entries, nxt
+
     async def remove_artifact_files(self, workspace: str, artifact_id: str) -> int:
         """Delete all objects of an artifact: DeleteObjects in batches of 1000 (per-object
         fallback for stores that lack it, e.g. GCS). Returns the number deleted."""

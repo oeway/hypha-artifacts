@@ -104,7 +104,7 @@ def create_scope(
 
 
 def generate_token(user_info: UserInfo, expires_in: int = 3600, view: Optional[str] = None,
-                   exact: bool = False) -> str:
+                   exact: bool = False, jti: Optional[str] = None) -> str:
     """Generate a JWT token for a user."""
     now = datetime.datetime.now(datetime.timezone.utc)
     expires_at = now + datetime.timedelta(seconds=expires_in)
@@ -125,6 +125,8 @@ def generate_token(user_info: UserInfo, expires_in: int = 3600, view: Optional[s
         payload["view"] = view
     if exact:
         payload["exact"] = True
+    if jti:
+        payload["jti"] = jti
     if user_info.orgs:
         payload["orgs"] = list(user_info.orgs)
     if user_info.aliases:
@@ -167,6 +169,7 @@ def decode_token(token: str, view_artifact: Optional[str] = None) -> UserInfo:
         orgs=payload.get("orgs") or [],
         aliases=payload.get("aliases") or [],
         delegated=bool(payload.get("exact")),
+        key_id=payload.get("jti"),
     )
     # Ensure user has admin on their own workspace — EXCEPT for delegated tokens, which must
     # carry exactly the rights they were minted with (a "read-only agent key" must not quietly
@@ -226,8 +229,23 @@ async def authenticate(authorization: str) -> UserInfo:
         return _admin_user()
     mesh = get_mesh_authenticator()
     if mesh is None or _is_local_token(token):
-        return decode_token(token)
+        user = decode_token(token)
+        if user.delegated:
+            await _check_key_registered(user)
+        return user
     return await mesh.authenticate(token)
+
+
+async def _check_key_registered(user: UserInfo):
+    """Delegated keys are valid only while their registry record exists (= revocable)."""
+    from hypha_artifacts.keys import get_key_registry
+    reg = get_key_registry()
+    if reg is None:
+        return
+    if not user.key_id:
+        raise HTTPException(status_code=401, detail="This key predates revocable keys; generate a new one")
+    if not await reg.is_active(user.id, user.key_id):
+        raise HTTPException(status_code=401, detail="This key was revoked")
 
 
 # FastAPI dependency

@@ -183,8 +183,55 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             orgs=[] if is_admin else list(user_info.orgs),
             aliases=[] if is_admin else list(user_info.aliases),
         )
-        token = generate_token(target_user, expires_in=expires_in, exact="admin" not in target_user.roles)
-        return {"token": token, "workspace": workspace, "user_id": user_id, "expires_in": expires_in}
+        exact = "admin" not in target_user.roles
+        key_id = None
+        if exact:
+            # every delegated key is registered so it can be listed and revoked individually
+            from hypha_artifacts.keys import get_key_registry
+            import uuid as _uuid
+            import time as _time
+            reg = get_key_registry()
+            if reg is not None:
+                key_id = _uuid.uuid4().hex
+                await reg.register(
+                    target_user.id, key_id,
+                    name=str(body.get("name") or "agent key"),
+                    workspaces={w: p.value for w, p in ws_perms.items()},
+                    expires_at=_time.time() + int(expires_in),
+                    scopes=list(extra_scopes or []),
+                )
+        token = generate_token(target_user, expires_in=expires_in, exact=exact, jti=key_id)
+        return {"token": token, "key_id": key_id, "workspace": workspace, "user_id": user_id,
+                "expires_in": expires_in}
+
+    def _key_owner(user_info: UserInfo) -> str:
+        if user_info.delegated:
+            raise HTTPException(status_code=403, detail="Agent keys cannot manage keys")
+        return user_info.id
+
+    def _registry():
+        from hypha_artifacts.keys import get_key_registry
+        reg = get_key_registry()
+        if reg is None:
+            raise HTTPException(status_code=404, detail="Key registry not enabled")
+        return reg
+
+    @router.get("/auth/keys")
+    async def list_keys(user_info: UserInfo = Depends(get_current_user)):
+        """List your active agent keys (id, name, workspaces, created/expiry; never the secret)."""
+        return await _registry().list(_key_owner(user_info))
+
+    @router.delete("/auth/keys/{key_id}")
+    async def revoke_key(key_id: str, user_info: UserInfo = Depends(get_current_user)):
+        """Revoke one of your agent keys (effective on every server within ~30 s)."""
+        if not await _registry().revoke(_key_owner(user_info), key_id):
+            raise HTTPException(status_code=404, detail="No such key")
+        return {"revoked": key_id}
+
+    @router.post("/auth/keys/revoke-all")
+    async def revoke_all_keys(user_info: UserInfo = Depends(get_current_user)):
+        """Revoke ALL of your agent keys."""
+        return {"revoked": await _registry().revoke_all(_key_owner(user_info))}
 
     @router.get("/auth/whoami")
     async def whoami(user_info: UserInfo = Depends(get_current_user)):
@@ -563,13 +610,25 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         offset: int = 0,
         limit: int = 1000,
         delimiter: Optional[str] = None,
+        cursor: Optional[str] = None,
         user_info: Optional[UserInfo] = Depends(get_optional_user),
     ):
-        """List files in an artifact (recursive; `delimiter=/` lists one directory level)."""
+        """List files in an artifact (recursive; `delimiter=/` lists one directory level).
+
+        Paging: pass `cursor=` (empty for the first page) to page by cursor instead of offset;
+        the response header `X-Next-Cursor` carries the next page's cursor (absent on the last
+        page). Cursor pages cost one storage request each, at any depth."""
         if delimiter not in (None, "", "/"):
             raise HTTPException(status_code=400, detail="delimiter must be '/'")
         offset, limit = max(0, offset), max(1, min(limit, 10000))
         try:
+            if cursor is not None:
+                entries, nxt = await controller.list_files(
+                    user_info, f"{workspace}/{alias}", workspace,
+                    version=version, stage=stage, prefix=prefix, limit=min(limit, 1000),
+                    delimiter=delimiter or None, cursor=cursor,
+                )
+                return JSONResponse(entries, headers={"X-Next-Cursor": nxt} if nxt else {})
             return await controller.list_files(
                 user_info, f"{workspace}/{alias}", workspace,
                 version=version, stage=stage, prefix=prefix,
@@ -611,13 +670,28 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         content_suffix = os.environ.get("CONTENT_DOMAIN_SUFFIX", "")
         if content_suffix and not getattr(request.state, "_subdomain_rewrite", False):
             from fastapi.responses import RedirectResponse
-            if "--" in workspace or "--" in alias or not _SUBDOMAIN_LABEL.match(f"{workspace}--{alias}"):
-                raise HTTPException(status_code=404, detail="This artifact cannot be served as a site")
-            target = f"https://{workspace}--{alias}{content_suffix}/{file_path or ''}"
+            label = f"{workspace}--{alias}"
+            if "--" in workspace or "--" in alias or not _SUBDOMAIN_LABEL.match(label):
+                # long or non-DNS names (e.g. ws-user-u-<32hex> workspaces): use the id host
+                try:
+                    _, _, internal_id = await controller.get_site_ref(f"{workspace}/{alias}", workspace)
+                except KeyError:
+                    raise HTTPException(status_code=404, detail="Artifact not found")
+                label = "a-" + internal_id.replace("-", "")
+                if not _SUBDOMAIN_LABEL.match(label):
+                    raise HTTPException(status_code=404, detail="This artifact cannot be served as a site")
+            target = f"https://{label}{content_suffix}/{file_path or ''}"
             if request.url.query:
                 target += f"?{request.url.query}"
             return RedirectResponse(target, status_code=307)
         is_subdomain = getattr(request.state, "_subdomain_rewrite", False)
+        if workspace == "_id":
+            if not is_subdomain:
+                raise HTTPException(status_code=404, detail="Not found")
+            try:
+                workspace, alias, _ = await controller.get_site_ref(alias, "_id")
+            except KeyError:
+                raise HTTPException(status_code=404, detail="Artifact not found")
         artifact_id = f"{workspace}/{alias}"
         if is_subdomain:
             if request.query_params.get("token"):

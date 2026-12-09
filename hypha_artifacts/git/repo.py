@@ -21,6 +21,15 @@ from hypha_artifacts.git.s3_async import create_async_s3_client
 logger = logging.getLogger(__name__)
 
 
+
+def _hex(sha) -> str:
+    """Git ids as 40-char hex: dulwich tree entries are ALREADY hex bytes (calling .hex() on
+    them doubled them to 80 chars); raw 20-byte digests are hexlified."""
+    if isinstance(sha, bytes):
+        return sha.hex() if len(sha) == 20 else sha.decode("ascii")
+    return str(sha)
+
+
 class S3GitRepo(BaseRepo):
     """A Git repository backed by S3 storage.
 
@@ -332,9 +341,15 @@ class S3GitRepo(BaseRepo):
         return ShaFile.from_raw_string(type_num, data, sha=sha_for_shafile)
 
     async def has_object_async(self, sha: ObjectID) -> bool:
-        """Check if an object exists."""
+        """Check if an object exists. Malformed ids are simply absent (dulwich asserts on them)."""
         if not self._initialized:
             await self.initialize()
+        if isinstance(sha, str):
+            sha = sha.encode()
+        if not isinstance(sha, bytes) or not (
+            (len(sha) == 40 and all(c in b"0123456789abcdef" for c in sha)) or len(sha) == 20
+        ):
+            return False
         return await self._object_store.contains_async(sha)
 
     async def get_tree_at_path_async(
@@ -455,7 +470,7 @@ class S3GitRepo(BaseRepo):
                     "name": name.decode("utf-8", errors="replace"),
                     "type": entry_type,
                     "mode": oct(mode),
-                    "sha": sha.hex() if isinstance(sha, bytes) else sha,
+                    "sha": _hex(sha),
                     "size": size,
                 }
             )
@@ -596,6 +611,6 @@ class S3GitRepo(BaseRepo):
                     "name": name.decode("utf-8", errors="replace"),
                     "type": entry_type,
                     "mode": oct(mode),
-                    "sha": sha.hex() if isinstance(sha, bytes) else sha,
+                    "sha": _hex(sha),
                     "size": size,
                 }

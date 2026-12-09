@@ -62,6 +62,8 @@ class UserInfo(BaseModel):
     # True for tokens minted via /auth/token by a non-admin: they carry EXACTLY their workspace
     # grants and are NOT matched by the owner's user-id/alias/org principals on artifacts.
     delegated: bool = False
+    # id of a delegated key (its registry record); None for every other credential
+    key_id: Optional[str] = None
     _metadata: Dict[str, Any] = PrivateAttr(default_factory=dict)
 
     def get_workspace(self) -> str:

@@ -193,6 +193,23 @@ def validate_git_path(path) -> str:
     return path
 
 
+def _encode_cursor(start_after: str) -> str:
+    import base64
+    return base64.urlsafe_b64encode(start_after.encode("utf-8")).decode().rstrip("=")
+
+
+def _decode_cursor(cursor: str) -> str:
+    import base64
+    try:
+        raw = base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True)
+        out = raw.decode("utf-8")
+        if not out:
+            raise ValueError
+        return out
+    except Exception:
+        raise ValueError("Invalid cursor")
+
+
 def _sha_str(sha) -> str:
     """Git object id as 40-char hex (dulwich ids are already-hex bytes; raw digests are 20 bytes)."""
     if isinstance(sha, bytes):
@@ -907,6 +924,25 @@ class ArtifactController:
         finally:
             await session.close()
 
+    async def get_site_ref(self, artifact_id: str, workspace: str):
+        """(workspace, alias, internal id) for site routing. `workspace == "_id"` means
+        `artifact_id` is the internal id (used by the a-<id> site host). No auth: reveals
+        only that a published-site path exists; serving it is permission-checked."""
+        session = await self._get_session()
+        try:
+            async with session.begin():
+                if workspace == "_id":
+                    row = (await session.execute(
+                        select(ArtifactModel).where(ArtifactModel.id == artifact_id.split("/")[-1])
+                    )).scalar_one_or_none()
+                    if row is None:
+                        raise KeyError("Artifact not found.")
+                else:
+                    row = await self._get_artifact(session, self._resolve_artifact_id(artifact_id, workspace))
+                return row.workspace, row.alias, row.id
+        finally:
+            await session.close()
+
     async def get_view_config(
         self,
         artifact_id: str,
@@ -1528,7 +1564,8 @@ class ArtifactController:
         offset: int = 0,
         limit: int = 1000,
         delimiter: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
+        cursor: Optional[str] = None,
+    ):
         """List files in an artifact.
 
         Args:
@@ -1559,8 +1596,21 @@ class ArtifactController:
         finally:
             await session.close()
 
-        # S3 listing outside the DB transaction (can take seconds for huge artifacts)
         staged_view = version == "stage" and artifact.staging is not None
+        if cursor is not None:
+            # Cursor mode: one S3 request per page, constant cost at any depth. Returns
+            # (entries, next_cursor); next_cursor is None on the last page.
+            start_after = _decode_cursor(cursor) if cursor else None
+            entries, nxt = await self._s3_for(artifact, parent).list_page(
+                artifact.workspace, artifact.id, version_index, prefix,
+                delimiter=delimiter, limit=limit, start_after=start_after)
+            if staged_view:
+                removed = {f["path"] for f in (convert_legacy_staging(artifact.staging) or {}).get("files", [])
+                           if f.get("_remove")}
+                entries = [e for e in entries if e["path"] not in removed]
+            return entries, (_encode_cursor(nxt) if nxt else None)
+
+        # S3 listing outside the DB transaction (can take seconds for huge artifacts)
         items = await self._s3_for(artifact, parent).list_files(
             artifact.workspace, artifact.id, version_index, prefix,
             delimiter=delimiter,

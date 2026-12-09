@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp
 
+from botocore.exceptions import ClientError as _S3ClientError
 from hypha_artifacts.database import Database
 from hypha_artifacts.s3 import S3Config, S3Controller
 from hypha_artifacts.artifact import ArtifactController
@@ -19,6 +20,9 @@ from hypha_artifacts.routes import create_router
 from hypha_artifacts.mesh_auth import MeshAccessConfig, MeshAuthenticator, set_mesh_authenticator
 
 logger = logging.getLogger("hypha_artifacts")
+
+
+_ID_LABEL = re.compile(r"^a-([0-9a-f]{32})$")
 
 
 class SubdomainRewriteMiddleware(BaseHTTPMiddleware):
@@ -40,7 +44,18 @@ class SubdomainRewriteMiddleware(BaseHTTPMiddleware):
         host = (request.headers.get("host") or "").split(":")[0].lower()
         if host.endswith(self.domain_suffix):
             subdomain = host[: -len(self.domain_suffix)]
-            if subdomain and "--" in subdomain:
+            m = _ID_LABEL.match(subdomain or "")
+            if m:
+                # a-<32 hex> → artifact by id: always fits a DNS label, whatever the names
+                h = m.group(1)
+                uid = f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
+                rest = request.scope.get("path", "/").lstrip("/")
+                new_path = f"/view/_id/{uid}/{rest}" if rest else f"/view/_id/{uid}"
+                request.scope["path"] = new_path
+                if "raw_path" in request.scope:
+                    request.scope["raw_path"] = new_path.encode("utf-8")
+                request.state._subdomain_rewrite = True
+            elif subdomain and "--" in subdomain:
                 # Split on first "--" only: workspace--alias
                 workspace, alias = subdomain.split("--", 1)
                 if workspace and alias:
@@ -127,6 +142,9 @@ def create_app(
     vectors_on = config.get("enable_vectors", True) and config.get("manage_schema", True)
     vector_engine = PgVectorSearchEngine(database.engine) if vectors_on else None
 
+    from hypha_artifacts.keys import KeyRegistry, set_key_registry
+    set_key_registry(KeyRegistry(s3_controller, ttl=float(os.environ.get("KEY_CACHE_TTL", "30"))))
+
     mesh_config = MeshAccessConfig.from_env()
     mesh = MeshAuthenticator(mesh_config) if mesh_config else None
 
@@ -167,7 +185,8 @@ def create_app(
         "allow_origins": [o.strip() for o in allowed_origins],
         "allow_credentials": False,
         "allow_methods": ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"],
-        "allow_headers": ["Content-Type", "Authorization"],
+        "allow_headers": ["Content-Type", "Authorization", "Range"],
+        "expose_headers": ["X-Next-Cursor", "Content-Range", "Content-Length", "ETag", "Accept-Ranges"],
     }
     # Add wildcard regex for per-artifact subdomains (e.g., *.art.amun.ai)
     if content_domain_suffix:
@@ -311,6 +330,37 @@ def create_app(
     async def reference_md(request: Request):
         return PlainTextResponse(render_reference(app, _base_url(request)),
                                  media_type="text/markdown; charset=utf-8")
+
+    @app.get("/health/ready", include_in_schema=False)
+    async def ready():
+        """Readiness: can this pod reach its database and object store right now?
+        (Liveness stays /health — a DB/S3 blip must take pods OUT of rotation, not restart them.)"""
+        import asyncio as _asyncio
+        from sqlalchemy import text as _text
+        checks = {}
+        try:
+            async def _db():
+                async with database.engine.connect() as conn:
+                    await conn.execute(_text("SELECT 1"))
+            await _asyncio.wait_for(_db(), timeout=3)
+            checks["database"] = "ok"
+        except Exception as e:
+            checks["database"] = f"fail: {type(e).__name__}"
+        try:
+            async def _s3():
+                async with s3_controller._get_client() as c:
+                    try:
+                        await c.head_bucket(Bucket=s3_controller.config.bucket)
+                    except _S3ClientError as e:
+                        # 403 = reachable but no ListBucket right (e.g. GCS): still serving
+                        if e.response.get("Error", {}).get("Code") not in ("403", "Forbidden", "AccessDenied"):
+                            raise
+            await _asyncio.wait_for(_s3(), timeout=3)
+            checks["storage"] = "ok"
+        except Exception as e:
+            checks["storage"] = f"fail: {type(e).__name__}"
+        ok = all(v == "ok" for v in checks.values())
+        return JSONResponse(status_code=200 if ok else 503, content={"ready": ok, **checks})
 
     @app.get("/health")
     async def health():

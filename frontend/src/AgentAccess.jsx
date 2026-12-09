@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { mintToken } from "./api.js";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { listKeys, mintToken, revokeAllKeys, revokeKey } from "./api.js";
 import { agentInstructions } from "./ConnectAgent.jsx";
 
 const LEVELS = [
@@ -12,7 +12,8 @@ const RANK = { r: 1, rw: 2, a: 3 };
 const EXPIRY = [
   { s: 3600, label: "1 hour" },
   { s: 86400, label: "1 day" },
-  { s: 7 * 86400, label: "7 days" }, // = server cap (MAX_DELEGATED_TOKEN_TTL) at artifact.aicell.io
+  { s: 7 * 86400, label: "7 days" },
+  { s: 30 * 86400, label: "30 days" }, // = server cap (MAX_DELEGATED_TOKEN_TTL) at artifact.aicell.io
 ];
 
 // Generate a scoped credential for an AI agent / script, plus ready-to-paste instructions.
@@ -27,7 +28,11 @@ export default function AgentAccess({ session }) {
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [name, setName] = useState("");
+  const [keys, setKeys] = useState(null);
   const origin = location.origin;
+  const refresh = useCallback(() => listKeys().then(setKeys).catch(() => setKeys([])), []);
+  useEffect(() => { refresh(); }, [refresh]);
 
   const chosen = Object.entries(grants).filter(([, p]) => p);
 
@@ -41,7 +46,9 @@ export default function AgentAccess({ session }) {
         permission: first[1],
         permissions: Object.fromEntries(rest),
         expires_in: expiry,
+        name: name.trim() || "agent key",
       });
+      refresh();
       setResult({ token: r.token, expiresAt: new Date(Date.now() + r.expires_in * 1000), grants: chosen });
     } catch (e) {
       setError(e.message);
@@ -83,6 +90,9 @@ export default function AgentAccess({ session }) {
           </tbody>
         </table>
         <div className="row">
+          <label>Name{" "}
+            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. lab notebook agent" maxLength={120} />
+          </label>
           <label>Expires after{" "}
             <select value={expiry} onChange={(e) => setExpiry(Number(e.target.value))}>
               {EXPIRY.map((x) => <option key={x.s} value={x.s}>{x.label}</option>)}
@@ -94,8 +104,7 @@ export default function AgentAccess({ session }) {
         </div>
         {error && <p className="error">{error}</p>}
         <p className="muted small">
-          Treat it like a password. It cannot be revoked individually before it expires, so prefer short
-          lifetimes and read-only access.
+          Treat it like a password. You can revoke it below at any time; revocation applies everywhere within ~30 seconds.
         </p>
       </section>
 
@@ -108,6 +117,37 @@ export default function AgentAccess({ session }) {
           <p className="muted small">Expires {result.expiresAt.toLocaleString()}.</p>
         </section>
       )}
+
+      <section className="card">
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <h3 style={{ margin: 0 }}>Your agent keys</h3>
+          {keys?.length > 0 && (
+            <button onClick={async () => {
+              if (confirm(`Revoke all ${keys.length} agent keys? Agents using them lose access.`)) {
+                await revokeAllKeys(); refresh();
+              }
+            }}>Revoke all</button>
+          )}
+        </div>
+        {keys === null && <p className="muted">Loading…</p>}
+        {keys?.length === 0 && <p className="muted">No active agent keys. Keys you generate appear here until they expire.</p>}
+        {keys?.length > 0 && (
+          <table className="grants">
+            <thead><tr><th>Name</th><th>Access</th><th>Created</th><th>Expires</th><th /></tr></thead>
+            <tbody>
+              {keys.map((k) => (
+                <tr key={k.id}>
+                  <td>{k.name}</td>
+                  <td>{Object.entries(k.workspaces || {}).map(([w, p]) => `${w}: ${(LEVELS.find((l) => l.v === p) || {}).label || p}`).join(", ")}</td>
+                  <td>{new Date(k.created_at * 1000).toLocaleDateString()}</td>
+                  <td>{new Date(k.expires_at * 1000).toLocaleDateString()}</td>
+                  <td><button onClick={async () => { await revokeKey(k.id); refresh(); }}>Revoke</button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </section>
 
       <section className="card">
         <h3>Without a generated credential</h3>

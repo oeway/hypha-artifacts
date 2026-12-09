@@ -52,6 +52,10 @@ def _uri_encode(s: str, encode_slash: bool = True) -> str:
         return quote(s, safe="-_.~/")
 
 
+class PreconditionFailed(Exception):
+    """A conditional write lost a race (HTTP 412)."""
+
+
 def _create_authorization_header(
     method: str,
     endpoint_url: str,
@@ -180,7 +184,8 @@ class AsyncS3Client:
     MAX_ATTEMPTS = 4
     _RETRY_EXC = (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, asyncio.TimeoutError)
 
-    async def _request(self, method: str, bucket: str, key: str, body: bytes = b""):
+    async def _request(self, method: str, bucket: str, key: str, body: bytes = b"",
+                       extra_headers: Optional[dict] = None):
         last_exc = None
         for attempt in range(self.MAX_ATTEMPTS):
             if attempt:
@@ -194,7 +199,11 @@ class AsyncS3Client:
                 headers, url = _create_authorization_header(*args)
             session = await self._get_session()
             try:
+                if extra_headers:
+                    headers = {**headers, **extra_headers}  # e.g. If-Match: standard, unsigned is fine
                 async with session.request(method, url, data=body if body else None, headers=headers) as response:
+                    if response.status == 412:
+                        raise PreconditionFailed(key)
                     if response.status in (499, 500, 502, 503, 504):  # 499: connection dropped mid-request
                         last_exc = Exception(f"S3 {method} {response.status}: {await response.text()}")
                         continue
@@ -211,9 +220,16 @@ class AsyncS3Client:
                 logger.warning("S3 %s %s attempt %d failed: %s", method, key, attempt + 1, e)
         raise last_exc
 
-    async def put_object(self, bucket: str, key: str, body: bytes) -> dict:
-        """Upload an object to S3 (retried on transient failures)."""
-        status, _ = await self._request("PUT", bucket, key, body)
+    async def put_object(self, bucket: str, key: str, body: bytes, *, if_match: Optional[str] = None,
+                         if_none_match: bool = False) -> dict:
+        """Upload an object (retried on transient failures). With ``if_match`` (an ETag) or
+        ``if_none_match`` the write is CONDITIONAL; a lost race raises PreconditionFailed."""
+        hdrs = {}
+        if if_match:
+            hdrs["If-Match"] = if_match
+        if if_none_match:
+            hdrs["If-None-Match"] = "*"
+        status, _ = await self._request("PUT", bucket, key, body, extra_headers=hdrs or None)
         return {"HTTPStatusCode": status}
 
     async def get_object(self, bucket: str, key: str) -> bytes:

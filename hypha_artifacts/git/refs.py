@@ -28,6 +28,10 @@ from hypha_artifacts.git.s3_async import create_async_s3_client
 logger = logging.getLogger(__name__)
 
 
+class RefsContainerCAS:
+    locks: dict = {}
+
+
 class S3RefsContainer(RefsContainer):
     """Git references container backed by S3.
 
@@ -151,6 +155,60 @@ class S3RefsContainer(RefsContainer):
         finally:
             await async_client.close()
 
+    # ── compare-and-swap ──────────────────────────────────────────────────
+    # The old check compared against an in-memory cache and then wrote unconditionally, so
+    # concurrent pushes (same process or another replica) both "won" and one was lost.
+    # Now: a per-ref lock serializes this process; the current value is re-read from S3
+    # (never the cache); and the write is conditional on the ETag that was read
+    # (If-Match / If-None-Match), so a racing replica makes it fail instead of clobbering.
+    def _lock_for(self, name: bytes):
+        import asyncio
+        key = (id(asyncio.get_running_loop()), self._bucket, self._prefix, name)
+        lock = RefsContainerCAS.locks.get(key)
+        if lock is None:
+            lock = RefsContainerCAS.locks[key] = asyncio.Lock()
+        return lock
+
+    async def _read_ref_etag(self, name: bytes):
+        key = f"{self._prefix}/{name.decode('utf-8')}"
+        async with self._s3_client_factory() as c:
+            try:
+                r = await c.get_object(Bucket=self._bucket, Key=key)
+                return (await r["Body"].read()).strip(), r.get("ETag")
+            except ClientError as e:
+                if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404"):
+                    return None, None
+                raise
+
+    async def _cas(self, name: bytes, old_value, new_value) -> bool:
+        from hypha_artifacts.git.s3_async import PreconditionFailed
+        async with self._lock_for(name):
+            current, etag = await self._read_ref_etag(name)
+            if current != old_value:
+                if current is None:
+                    self._refs_cache.pop(name, None)
+                else:
+                    self._refs_cache[name] = current
+                return False
+            if new_value is None:
+                await self._delete_ref_async(name)
+                return True
+            if not self._s3_config:
+                raise RuntimeError("s3_config is required for write operations")
+            key = f"{self._prefix}/{name.decode('utf-8')}"
+            client = create_async_s3_client(self._s3_config)
+            try:
+                try:
+                    await client.put_object(self._bucket, key, new_value + b"\n", if_match=etag)
+                except PreconditionFailed:
+                    # another writer (e.g. another replica) moved the ref in between
+                    self._refs_cache.pop(name, None)
+                    return False
+            finally:
+                await client.close()
+            self._refs_cache[name] = new_value
+            return True
+
     async def _delete_ref_async(self, name: bytes):
         """Delete a reference from S3 using native async."""
         key = f"{self._prefix}/{name.decode('utf-8')}"
@@ -199,14 +257,10 @@ class S3RefsContainer(RefsContainer):
         if not self._initialized:
             await self.initialize()
 
-        # Check old value if provided (CAS)
-        if old_value is not None:
-            current = self._refs_cache.get(name)
-            if current != old_value:
-                return False
-
-        await self._write_ref_async(name, value)
-        return True
+        if old_value is None:
+            await self._write_ref_async(name, value)
+            return True
+        return await self._cas(name, old_value, value)
 
     async def delete_ref_async(
         self,
@@ -217,13 +271,10 @@ class S3RefsContainer(RefsContainer):
         if not self._initialized:
             await self.initialize()
 
-        if old_value is not None:
-            current = self._refs_cache.get(name)
-            if current != old_value:
-                return False
-
-        await self._delete_ref_async(name)
-        return True
+        if old_value is None:
+            await self._delete_ref_async(name)
+            return True
+        return await self._cas(name, old_value, None)
 
     async def get_all_refs_async(self) -> dict[Ref, ObjectID]:
         """Get all references."""

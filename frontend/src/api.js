@@ -91,17 +91,21 @@ export async function listChildren(ws, alias) {
 }
 
 export const readArtifact = (ws, alias) => api(`/artifacts/${enc(ws)}/${enc(alias)}?silent=true`);
-// One folder level of an artifact (server-side delimiter listing, paged 1000 at a time), so a
-// folder with 100k files never requires listing the whole artifact.
-export const MAX_FOLDER_ENTRIES = 20000;
-export async function listDir(ws, alias, prefix = "") {
+// One folder level of an artifact, paged by server cursor (one storage request per 1000
+// entries at any depth). onPage(entries) lets the view fill in while big folders load.
+export const MAX_FOLDER_ENTRIES = 200000;
+export async function listDir(ws, alias, prefix = "", onPage) {
   const out = [];
-  for (let offset = 0; offset < MAX_FOLDER_ENTRIES; offset += 1000) {
-    const q = new URLSearchParams({ delimiter: "/", limit: "1000", offset: String(offset) });
+  let cursor = "";
+  while (out.length < MAX_FOLDER_ENTRIES) {
+    const q = new URLSearchParams({ delimiter: "/", limit: "1000", cursor });
     if (prefix) q.set("prefix", prefix);
-    const page = await api(`/files/${enc(ws)}/${enc(alias)}?${q}`);
+    const res = await api(`/files/${enc(ws)}/${enc(alias)}?${q}`, { raw: true });
+    const page = await res.json();
     out.push(...page);
-    if (page.length < 1000) return { entries: out, truncated: false };
+    onPage?.(out);
+    cursor = res.headers.get("x-next-cursor");
+    if (!cursor) return { entries: out, truncated: false };
   }
   return { entries: out, truncated: true };
 }
@@ -119,3 +123,8 @@ export async function fetchFile(ws, alias, path, { signal } = {}) {
 }
 
 export const mintToken = (body) => api("/auth/token", { method: "POST", body });
+
+// ── agent keys (revocable delegated credentials) ──
+export const listKeys = () => api("/auth/keys");
+export const revokeKey = (id) => api(`/auth/keys/${encodeURIComponent(id)}`, { method: "DELETE" });
+export const revokeAllKeys = () => api("/auth/keys/revoke-all", { method: "POST" });

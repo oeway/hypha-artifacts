@@ -299,3 +299,44 @@ def test_part_size_recommendation():
     for size in (50 * GiB, 500 * GiB, 5 * 1024 * GiB):
         ps = C.recommend_part_size(size)
         assert ps % MiB == 0 and -(-size // ps) <= 9001 and ps <= 5 * GiB
+
+
+# ── cursor pagination: constant cost per page, complete and ordered ───────
+
+
+async def test_cursor_paging_files_and_dirs(client, tok, s3_controller):
+    await _art(client, tok, "cur", [("top.txt", b"t"), ("a-dir/x.txt", b"x"), ("z-dir/y.txt", b"y")])
+    art = (await client.get(f"/artifacts/{WS}/cur", headers=H(tok))).json()
+    await _bulk_put(s3_controller, art["_id"], 2500, prefix="many/")
+    # one level, small pages: dirs never repeat, nothing skipped
+    seen, cursor, pages = [], "", 0
+    while True:
+        r = await client.get(f"/files/{WS}/cur", params={"delimiter": "/", "limit": 2, "cursor": cursor},
+                             headers=H(tok))
+        assert r.status_code == 200
+        seen += [(e["type"], e["name"]) for e in r.json()]
+        pages += 1
+        cursor = r.headers.get("x-next-cursor")
+        if not cursor:
+            break
+    assert seen == [("directory", "a-dir"), ("directory", "many"), ("file", "top.txt"), ("directory", "z-dir")]
+    # deep folder: 2500 files in 1000-entry pages, in order, no duplicates
+    names, cursor = [], ""
+    while cursor is not None:
+        r = await client.get(f"/files/{WS}/cur", params={"delimiter": "/", "prefix": "many/", "limit": 1000,
+                                                       "cursor": cursor}, headers=H(tok))
+        names += [e["name"] for e in r.json()]
+        cursor = r.headers.get("x-next-cursor")
+    assert len(names) == 2500 and names == sorted(names) and len(set(names)) == 2500
+
+
+async def test_forged_cursor_cannot_escape_artifact(client, tok):
+    import base64
+    await _art(client, tok, "cur2", [("a.txt", b"a")])
+    await _art(client, tok, "cur3", [("secret.txt", b"s")])
+    for raw in ("../", "../../cur3", "\x00", "a" * 3000):
+        c = base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+        r = await client.get(f"/files/{WS}/cur2", params={"cursor": c}, headers=H(tok))
+        assert r.status_code in (200, 400)
+        assert all("secret" not in e["path"] for e in (r.json() if r.status_code == 200 else []))
+    assert (await client.get(f"/files/{WS}/cur2", params={"cursor": "!!!"}, headers=H(tok))).status_code == 400

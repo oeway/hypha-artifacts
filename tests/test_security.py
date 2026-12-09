@@ -399,3 +399,40 @@ async def test_operator_minted_user_token_is_not_admin(client, admin_token):
     # it is a delegated token: it cannot mint (and so cannot renew/re-scope) further tokens
     r = await client.post("/auth/token", json={"workspace": "lab-x", "permission": "r"}, headers=H(tok))
     assert r.status_code == 403, r.text
+
+
+async def test_site_id_host_for_long_workspace_names(app, monkeypatch):
+    """ws-user-u-<32hex> workspaces can't fit <ws>--<alias> in a 63-char DNS label: /view
+    redirects to a-<id>, which serves (permission-checked) and does the cookie exchange."""
+    import httpx
+    from httpx import ASGITransport
+    from hypha_artifacts.main import create_app
+    long_ws = "ws-user-u-" + "c" * 32
+    owner = make_token("siteowner", long_ws)
+    async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        r = await c.post(f"/artifacts/{long_ws}", json={"alias": "quarterly-imaging-report", "manifest": {"n": 1}, "stage": True},
+                         headers=H(owner))
+        art_id = r.json()["_id"]
+        await c.put(f"/files/{long_ws}/quarterly-imaging-report/index.html?stage=true", content=b"<h1>long-ws-site</h1>", headers=H(owner))
+        await c.post(f"/artifacts/{long_ws}/quarterly-imaging-report/commit", json={}, headers=H(owner))
+        await c.post(f"/artifacts/{long_ws}/quarterly-imaging-report/enable-view", headers=H(owner))
+    monkeypatch.setenv("CONTENT_DOMAIN_SUFFIX", ".art.test")
+    app2 = create_app(database=app.state.database, s3_controller=app.state.s3_controller, config={"manage_schema": True})
+    label = "a-" + art_id.replace("-", "")
+    assert len(label) <= 63
+    async with httpx.AsyncClient(transport=ASGITransport(app=app2), base_url="https://api.art.test") as c:
+        r = await c.get(f"/view/{long_ws}/quarterly-imaging-report/index.html", follow_redirects=False)
+        assert r.status_code == 307 and r.headers["location"] == f"https://{label}.art.test/index.html"
+    async with httpx.AsyncClient(transport=ASGITransport(app=app2), base_url=f"https://{label}.art.test") as c:
+        assert (await c.get("/")).status_code == 403  # private
+        r = await c.get(f"/?token={owner}", follow_redirects=False)
+        assert r.status_code == 303
+        cookie = r.cookies.get("__Host-hart_view")
+        r = await c.get("/", cookies={"__Host-hart_view": cookie})
+        assert r.status_code == 200 and b"long-ws-site" in r.content
+    async with httpx.AsyncClient(transport=ASGITransport(app=app2), base_url=f"https://a-{'0' * 32}.art.test") as c:
+        assert (await c.get("/")).status_code == 404
+    async with httpx.AsyncClient(transport=ASGITransport(app=app2), base_url="http://test") as c:
+        # the internal _id route is only reachable through the site host
+        monkeypatch.delenv("CONTENT_DOMAIN_SUFFIX")
+        assert (await c.get(f"/view/_id/{art_id}/")).status_code in (403, 404)
