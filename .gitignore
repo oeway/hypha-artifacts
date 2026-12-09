@@ -4,3 +4,4 @@ __pycache__/
 *.egg-info/
 hypha_artifacts/ui_dist/
 frontend/node_modules/
+.coverage

@@ -193,6 +193,13 @@ def validate_git_path(path) -> str:
     return path
 
 
+def _sha_str(sha) -> str:
+    """Git object id as 40-char hex (dulwich ids are already-hex bytes; raw digests are 20 bytes)."""
+    if isinstance(sha, bytes):
+        return sha.hex() if len(sha) == 20 else sha.decode("ascii")
+    return str(sha)
+
+
 def _committed_index(i: int, versions: list) -> int:
     """Explicit indices address COMMITTED versions only — index len(versions) is the staged
     new-version folder, which must be requested as version="stage" (editor-only)."""
@@ -2301,8 +2308,9 @@ class ArtifactController:
         await repo.initialize()
         return repo
 
-    async def _resolve_git_version(self, repo, version):
-        """Resolve version string to git commit SHA."""
+    async def _resolve_git_version(self, repo, version, versions=None):
+        """Resolve a version to a commit SHA: branch, tag, a recorded version name
+        (artifact.versions[].version, as returned by commit), or a full 40-hex SHA."""
         if version is None or version == "latest":
             return await repo.head_async()
         if version == "stage":
@@ -2326,11 +2334,18 @@ class ArtifactController:
                 if target in refs:
                     return refs[target]
             return val
-        # Try as SHA
-        version_bytes = version.encode() if isinstance(version, str) else version
-        if len(version_bytes) >= 7 and await repo.has_object_async(version_bytes):
-            return version_bytes
-        raise ValueError(f"Cannot resolve git version '{version}'")
+        # Try as a recorded version name (e.g. "v1" returned by a git commit)
+        for v in reversed(versions or []):
+            if v.get("version") == version and v.get("sha") and re.fullmatch(r"[0-9a-f]{40}", str(v["sha"])):
+                return str(v["sha"]).encode()
+        # Try as a full SHA (dulwich asserts on anything else, which used to surface as a 500)
+        if isinstance(version, str) and re.fullmatch(r"[0-9a-f]{40}", version):
+            try:
+                if await repo.has_object_async(version.encode()):
+                    return version.encode()
+            except Exception:
+                pass
+        raise ValueError(f"Cannot resolve git version '{version}' (use a branch, tag, version name or full SHA)")
 
     # ── Git file operations ──────────────────────────────────────────────
 
@@ -2350,7 +2365,7 @@ class ArtifactController:
                     )
                     await session.execute(stmt)
             repo = await self._get_git_repo(artifact)
-            commit_sha = await self._resolve_git_version(repo, version)
+            commit_sha = await self._resolve_git_version(repo, version, artifact.versions)
             if commit_sha is None:
                 raise ValueError("No commits in repository")
             content = await repo.get_file_content_async(file_path, commit_sha)
@@ -2371,7 +2386,7 @@ class ArtifactController:
                 artifact, parent = await self._get_artifact_with_parent(session, artifact_id)
                 self._check_permission_or_raise(artifact, parent, user_info, "list_files")
             repo = await self._get_git_repo(artifact)
-            commit_sha = await self._resolve_git_version(repo, version)
+            commit_sha = await self._resolve_git_version(repo, version, artifact.versions)
             if commit_sha is None:
                 return []
             entries = await repo.list_tree_async(path, commit_sha)
@@ -2465,7 +2480,12 @@ class ArtifactController:
 
             # Build git objects
             repo = await self._get_git_repo(artifact)
-            head_sha = await repo.head_async()
+            branch_ref = f"refs/heads/{branch}".encode()
+            refs = await repo.get_refs_async()
+            # Build on the TARGET branch's tip (a new branch forks from HEAD). Building on HEAD
+            # and then CAS-updating the branch silently dropped every commit on a branch that
+            # had diverged from the default one.
+            head_sha = refs.get(branch_ref) or await repo.head_async()
 
             # Create blob objects
             objects_to_add = []
@@ -2513,9 +2533,10 @@ class ArtifactController:
 
             await repo._object_store.add_objects_async([(commit, None)])
 
-            # Update branch ref
-            branch_ref = f"refs/heads/{branch}".encode()
-            await repo.set_ref_async(branch_ref, commit.id, head_sha)
+            # Update branch ref (compare-and-swap against the tip we built on)
+            moved = await repo.set_ref_async(branch_ref, commit.id, refs.get(branch_ref))
+            if moved is False:
+                raise ValueError(f"Branch '{branch}' changed while committing; retry the commit.")
 
             # Clean up staging files from S3
             for f in staged_files:
@@ -2547,7 +2568,7 @@ class ArtifactController:
                         "version": v_name,
                         "comment": message or f"Commit by {author_name}",
                         "created_at": now,
-                        "sha": commit.id.hex() if isinstance(commit.id, bytes) else commit.id.decode("ascii") if isinstance(commit.id, bytes) else str(commit.id),
+                        "sha": _sha_str(commit.id),
                     })
                     artifact.versions = versions
                     artifact.file_count = len(existing_flat)
@@ -2558,7 +2579,7 @@ class ArtifactController:
             finally:
                 await session2.close()
 
-            commit_sha_str = commit.id.hex() if isinstance(commit.id, bytes) and len(commit.id) == 20 else commit.id.decode("ascii") if isinstance(commit.id, bytes) else str(commit.id)
+            commit_sha_str = _sha_str(commit.id)
             return {
                 "sha": commit_sha_str,
                 "branch": branch,
@@ -2585,7 +2606,7 @@ class ArtifactController:
                 self._check_permission_or_raise(artifact, parent, user_info, "edit")
             repo = await self._get_git_repo(artifact)
             if source:
-                source_sha = await self._resolve_git_version(repo, source)
+                source_sha = await self._resolve_git_version(repo, source, artifact.versions)
             else:
                 source_sha = await repo.head_async()
             if source_sha is None:
@@ -2946,8 +2967,8 @@ class ArtifactController:
                 self._check_permission_or_raise(artifact, parent, user_info, "read")
             repo = await self._get_git_repo(artifact)
             await repo.ensure_packs_loaded()
-            base_sha = await self._resolve_git_version(repo, base_version)
-            head_sha = await self._resolve_git_version(repo, head_version)
+            base_sha = await self._resolve_git_version(repo, base_version, artifact.versions)
+            head_sha = await self._resolve_git_version(repo, head_version, artifact.versions)
             if not base_sha or not head_sha:
                 raise ValueError("Cannot diff: one or both versions not found")
             return await compute_diff_async(repo, base_sha, head_sha, include_content=include_content)

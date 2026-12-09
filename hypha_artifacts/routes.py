@@ -1171,7 +1171,13 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         silent: bool = False,
         user_info: UserInfo = Depends(get_current_user),
     ):
-        """Get a file from a git-storage artifact."""
+        """Get a file from a git-storage artifact (an empty path lists the root directory)."""
+        if not file_path or file_path.endswith("/"):
+            # `/git/files/` and `/git/files/dir/` are directory listings; this path-route is
+            # registered first and used to swallow them as a request for file "".
+            return await controller.list_git_files(
+                user_info, alias, workspace, path=file_path.rstrip("/"), version=version,
+            )
         try:
             content = await controller.get_git_file(
                 user_info, alias, workspace,

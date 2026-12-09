@@ -23,6 +23,16 @@ from dulwich.objects import Blob, Commit, Tree
 logger = logging.getLogger(__name__)
 
 
+
+def _content(data: bytes):
+    """Diff content for a JSON response: text as str; binary as {"base64": ...} (raw bytes made
+    FastAPI fail with a UnicodeDecodeError)."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        import base64
+        return {"encoding": "base64", "data": base64.b64encode(data).decode("ascii")}
+
 async def flatten_tree_async(repo, tree_sha, prefix=""):
     """Recursively flatten a git tree into a dict of {path: {"sha": blob_sha, "mode": mode}}.
 
@@ -204,7 +214,7 @@ async def compute_diff_async(
             new_blob = await repo.get_object_async(entry["sha"])
             file_info["new_size"] = len(new_blob.data)
             file_info["old_content"] = None
-            file_info["new_content"] = new_blob.data
+            file_info["new_content"] = _content(new_blob.data)
         else:
             # Fetch size even without content
             new_blob = await repo.get_object_async(entry["sha"])
@@ -233,7 +243,7 @@ async def compute_diff_async(
         if include_content:
             old_blob = await repo.get_object_async(entry["sha"])
             file_info["old_size"] = len(old_blob.data)
-            file_info["old_content"] = old_blob.data
+            file_info["old_content"] = _content(old_blob.data)
             file_info["new_content"] = None
         else:
             old_blob = await repo.get_object_async(entry["sha"])
@@ -270,8 +280,8 @@ async def compute_diff_async(
             new_blob = await repo.get_object_async(head_entry["sha"])
             file_info["old_size"] = len(old_blob.data)
             file_info["new_size"] = len(new_blob.data)
-            file_info["old_content"] = old_blob.data
-            file_info["new_content"] = new_blob.data
+            file_info["old_content"] = _content(old_blob.data)
+            file_info["new_content"] = _content(new_blob.data)
         else:
             old_blob = await repo.get_object_async(base_entry["sha"])
             new_blob = await repo.get_object_async(head_entry["sha"])
