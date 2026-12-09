@@ -17,7 +17,7 @@ import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 
 pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl; // served from our own origin (CSP 'self')
 import { fetchFile, presign } from "./api.js";
-import { resolve } from "./Browser.jsx";
+import { kind, resolve } from "./util.js";
 
 // In-browser rendering. Security model:
 // - Media (img/video/audio) load from short-lived presigned S3 URLs (another origin) —
@@ -28,23 +28,6 @@ import { resolve } from "./Browser.jsx";
 //   EMPTY sandbox (no scripts, opaque origin).
 
 const MB = 1024 * 1024;
-const kind = (ext) => {
-  ext = (ext || "").toLowerCase();
-  if (["png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "svg", "ico"].includes(ext)) return "image";
-  if (["tif", "tiff"].includes(ext)) return "tiff";
-  if (["mp4", "webm", "mov", "m4v", "ogv"].includes(ext)) return "video";
-  if (["mp3", "wav", "ogg", "flac", "m4a", "aac", "opus"].includes(ext)) return "audio";
-  if (ext === "pdf") return "pdf";
-  if (["md", "markdown"].includes(ext)) return "markdown";
-  if (ext === "ipynb") return "notebook";
-  if (["csv", "tsv"].includes(ext)) return "table";
-  if (["json", "geojson", "jsonl"].includes(ext)) return "json";
-  if (["html", "htm"].includes(ext)) return "html";
-  if (TEXT_EXT.has(ext)) return "code";
-  return "unknown";
-};
-const TEXT_EXT = new Set(("txt log py js mjs ts tsx jsx css scss yaml yml toml ini cfg conf sh bash zsh r jl c h cpp hpp cc java kt go rs rb php pl sql xml " +
-  "tex bib rst cmake makefile dockerfile env gitignore swift scala lua m mat proto graphql vue svelte").split(" "));
 const LANG = { py: "python", js: "javascript", mjs: "javascript", jsx: "javascript", ts: "typescript", tsx: "typescript", yml: "yaml",
   sh: "bash", zsh: "bash", r: "r", jl: "julia", h: "c", hpp: "cpp", cc: "cpp", kt: "kotlin", rs: "rust", rb: "ruby", pl: "perl",
   htm: "xml", html: "xml", tex: "latex", m: "matlab", dockerfile: "dockerfile", makefile: "makefile", cfg: "ini", conf: "ini" };
@@ -122,19 +105,24 @@ function Render({ r, kind: k, ext }) {
           setState({});
         } else {
           const res = await fetchFile(r.ws, r.alias, r.path, { signal: ctl.signal });
+          const cap = { pdf: 100 * MB, tiff: 100 * MB }[effective] ?? 20 * MB;
           const size = Number(res.headers.get("content-length") || 0);
-          const cap = { pdf: 300 * MB, tiff: 600 * MB }[effective] ?? 20 * MB;
           if (size > cap) {
             ctl.abort();
             setState({ tooBig: size });
             return;
           }
-          if (effective === "pdf") {
-            setState({ buffer: await res.arrayBuffer() });
-          } else if (effective === "tiff") {
-            setState({ buffer: await res.arrayBuffer() });
+          // Never trust the header alone: stream and stop at the cap (a tab must not try to
+          // hold a multi-GB file in memory).
+          const buf = await readCapped(res, cap, ctl);
+          if (buf === null) {
+            setState({ tooBig: size || cap + 1 });
+            return;
+          }
+          if (effective === "pdf" || effective === "tiff") {
+            setState({ buffer: buf });
           } else {
-            setState({ text: await res.text() });
+            setState({ text: new TextDecoder().decode(buf) });
           }
         }
       } catch (e) {
@@ -147,7 +135,12 @@ function Render({ r, kind: k, ext }) {
   useEffect(() => () => { if (state.url?.startsWith("blob:")) URL.revokeObjectURL(state.url); }, [state.url]);
 
   if (state.error) return <p className="error">{state.error}</p>;
-  if (state.tooBig) return <p>File is {(state.tooBig / MB).toFixed(0)} MB — too large to render here. Use Download.</p>;
+  if (state.tooBig) return (
+    <div className="center col">
+      <p>This file is {(state.tooBig / MB).toFixed(0)} MB — too large to preview in the browser.</p>
+      <p className="muted">Use Download, or read part of it with an HTTP Range request (see the API guide).</p>
+    </div>
+  );
   if (effective === "unknown") {
     return (
       <div className="center">
@@ -171,6 +164,26 @@ function Render({ r, kind: k, ext }) {
     case "html": return <Html text={state.text} />;
     default: return <Code text={state.text} lang={LANG[ext] || ext} />;
   }
+}
+
+async function readCapped(res, cap, ctl) {
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > cap) {
+      ctl.abort();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out.buffer;
 }
 
 function prettyJson(text) {

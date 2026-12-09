@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "vendor-svar": "./scripts/vendor-svar-assets.sh"
+    "vendor-svar": "./scripts/vendor-svar-assets.sh",
+    "test": "vitest run"
   },
   "dependencies": {
     "@svar-ui/react-filemanager": "2.6.0",
@@ -21,6 +22,7 @@
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^6.3.1",
-    "vite": "^8.4.2"
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
   }
 }

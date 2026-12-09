@@ -7,6 +7,7 @@ export default function Login({ onSignedIn }) {
   const [flow, setFlow] = useState(null); // {user_code, verification_url, interval, same_tab}
   const [status, setStatus] = useState("idle"); // idle | starting | waiting | error
   const [message, setMessage] = useState("");
+  const [blocked, setBlocked] = useState(false);
   const timer = useRef(null);
   const deadline = useRef(0);
 
@@ -24,12 +25,27 @@ export default function Login({ onSignedIn }) {
         window.location.assign(f.verification_url);
         return;
       }
-      window.open(f.verification_url, "_blank", "noopener");
+      openApproval(f.verification_url);
       schedule(f.interval);
     } catch (e) {
       setStatus("error");
       setMessage(e.message || "Could not start sign-in.");
     }
+  }
+
+  // A real popup we keep a handle to, so it can be closed for the user once they approve.
+  // (hypha.run is our own identity provider, so letting it see window.opener is fine.)
+  const popup = useRef(null);
+  function openApproval(url) {
+    const w = 520, h = 760;
+    const left = Math.max(0, window.screenX + (window.outerWidth - w) / 2);
+    const top = Math.max(0, window.screenY + (window.outerHeight - h) / 2);
+    popup.current = window.open(url, "hypha-signin", `popup,width=${w},height=${h},left=${left},top=${top}`);
+    setBlocked(!popup.current);
+  }
+  function closePopup() {
+    try { popup.current?.close(); } catch {}
+    popup.current = null;
   }
 
   function schedule(interval) {
@@ -46,8 +62,10 @@ export default function Login({ onSignedIn }) {
     try {
       const r = await loginPoll();
       if (r.status === "pending") return schedule(flow?.interval ?? 5);
+      if (r.status !== "pending") closePopup();
       if (r.status === "ok") {
         saveSession({ token: r.access_token, expiresAt: Date.now() + r.expires_in * 1000, user: r.user });
+        window.focus();
         onSignedIn();
         return;
       }
@@ -74,44 +92,46 @@ export default function Login({ onSignedIn }) {
   }, []);
 
   return (
-    <div className="login">
-      <div className="login-card">
-        <div className="brand">
-          <span className="logo">◆</span>
-          <div>
-            <h1>AICell Artifacts</h1>
-            <p className="muted">Lab data on the KTH S3 store — for the aicell-lab organization on Mycolab.</p>
-          </div>
-        </div>
+    <main className="login">
+      <div className="login-panel">
+        <p className="wordmark">AICell Artifacts</p>
+        <h1>The lab's research data on KTH storage</h1>
+        <p className="lede">
+          Browse and preview datasets, models and results — and hand them to your AI agent with one paste.
+          For members of the <b>aicell-lab</b> organization on Mycolab.
+        </p>
 
         {status !== "waiting" && (
           <button className="primary big" onClick={start} disabled={status === "starting"}>
-            {status === "starting" ? "Starting…" : "Sign in with Hypha"}
+            {status === "starting" ? "Opening hypha.run…" : "Sign in with Hypha"}
           </button>
         )}
 
         {status === "waiting" && flow && (
-          <div className="waiting">
-            <p>Approve this sign-in on <b>hypha.run</b> (a new tab opened). Check that it shows this code:</p>
+          <div className="waiting" role="status">
+            <p>
+              {blocked
+                ? "Your browser blocked the sign-in window. Open it, then approve:"
+                : "Approve the sign-in in the hypha.run window. It closes by itself when you're done."}
+            </p>
+            <p className="code-label">The window should show this code</p>
             <div className="code">{flow.user_code}</div>
             <div className="row">
-              <a className="button" href={flow.verification_url} target="_blank" rel="noopener noreferrer">
-                Open hypha.run again
-              </a>
-              <span className="spinner" /> <span className="muted">Waiting for approval…</span>
+              <button onClick={() => openApproval(flow.verification_url)}>
+                {blocked ? "Open hypha.run" : "Reopen the window"}
+              </button>
+              <span className="spinner" aria-hidden="true" />
+              <span className="muted">Waiting for approval</span>
             </div>
           </div>
         )}
 
-        {message && <p className="error">{message}</p>}
+        {message && <p className="error" role="alert">{message}</p>}
 
-        <div className="footnote">
-          <p>
-            Agents and scripts: read <a href="/SKILL.md">/SKILL.md</a> — the full HTTP API guide.
-            After signing in you can generate a scoped credential for an agent.
-          </p>
-        </div>
+        <p className="aside">
+          Agents and scripts: the full HTTP API is described in <a href="/SKILL.md">/SKILL.md</a>.
+        </p>
       </div>
-    </div>
+    </main>
   );
 }

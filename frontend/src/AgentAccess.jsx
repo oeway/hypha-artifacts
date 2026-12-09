@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { mintToken } from "./api.js";
+import { agentInstructions } from "./ConnectAgent.jsx";
 
 const LEVELS = [
   { v: "", label: "no access" },
@@ -49,21 +50,9 @@ export default function AgentAccess({ session }) {
     }
   }
 
-  const instructions = useMemo(() => {
-    if (!result) return "";
-    const access = result.grants.map(([w, p]) => `  - workspace \`${w}\`: ${LEVELS.find((l) => l.v === p).label}`).join("\n");
-    return `You have access to the AICell lab data store (KTH S3) through the hypha-artifacts HTTP API.
-
-1. First read the API guide and follow it: ${origin}/SKILL.md
-2. Authenticate EVERY request with this header (keep the token secret, never print or commit it):
-   Authorization: Bearer ${result.token}
-3. Your access (expires ${result.expiresAt.toISOString()}):
-${access}
-4. Check your access: curl -s -H "Authorization: Bearer $ARTIFACT_TOKEN" ${origin}/auth/whoami
-
-Use multipart upload for files over 200 MB, stage changes and commit them, and do not delete
-data unless explicitly asked.`;
-  }, [result, origin]);
+  const instructions = useMemo(() => (result
+    ? agentInstructions({ origin, token: result.token, grants: result.grants, expiresAt: result.expiresAt })
+    : ""), [result, origin]);
 
   const env = result ? `export ARTIFACT_URL=${origin}\nexport ARTIFACT_TOKEN=${result.token}` : "";
 

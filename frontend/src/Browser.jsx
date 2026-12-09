@@ -1,6 +1,7 @@
-import { lazy, Suspense, useCallback, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Filemanager, Willow } from "@svar-ui/react-filemanager";
-import { listArtifacts, listChildren, listFiles, presign } from "./api.js";
+import { listArtifacts, listChildren, listDir, MAX_FOLDER_ENTRIES, presign } from "./api.js";
+import { resolve } from "./util.js";
 const Viewer = lazy(() => import("./Viewer.jsx"));
 
 // Path model shown in the file manager (ids are paths, as SVAR expects):
@@ -8,17 +9,6 @@ const Viewer = lazy(() => import("./Viewer.jsx"));
 //   /<workspace>/<alias>                           artifact (collection or not)
 //   /<workspace>/<alias>/@<child>                  child artifact of a collection (same workspace)
 //   /<workspace>/<alias>[/@<child>…]/<dir>/<file>  files inside the artifact (latest version)
-export function resolve(id) {
-  const seg = id.split("/").filter(Boolean);
-  if (seg.length === 0) return { level: "root" };
-  const ws = seg[0];
-  if (seg.length === 1) return { level: "workspace", ws };
-  let alias = seg[1];
-  let i = 2;
-  while (i < seg.length && seg[i].startsWith("@")) alias = seg[i++].slice(1);
-  const path = seg.slice(i).join("/");
-  return { level: path ? "path" : "artifact", ws, alias, path, artifactId: seg.slice(0, i).join("/") };
-}
 
 const KNOWN_ICONS = new Set("7z rar zip css html js php md xml sql aif mid mp3 waw wma doc docx txt avi mov mp4 mpeg mpg pdf xls xlsx gif jpg jpeg png psd tiff svg folder file multiple search none".split(" "));
 const ICON_ALIASES = { tif: "tiff", htm: "html", markdown: "md", csv: "xls", tsv: "xls", json: "js", ts: "js", py: "file", ipynb: "file", wav: "waw", webm: "mp4", mkv: "avi", ome: "tiff", webp: "png", bmp: "png", gz: "zip", tar: "zip" };
@@ -36,9 +26,17 @@ function icon(file, size) {
 export default function Browser({ session }) {
   const apiRef = useRef(null);
   const meta = useRef(new Map()); // artifactId -> artifact json
-  const files = useRef(new Map()); // artifactId -> [{path,size,last_modified}]
   const [viewing, setViewing] = useState(null);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  // The info pane is useful beside the list; on a phone it would cover the list entirely.
+  const [wide, setWide] = useState(() => window.matchMedia("(min-width: 900px)").matches);
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 900px)");
+    const on = () => setWide(mq.matches);
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, []);
   const [extra, setExtra] = useState([]);
   const [goto, setGoto] = useState("");
 
@@ -69,11 +67,6 @@ export default function Browser({ session }) {
       return artifactEntries(id, await listArtifacts(r.ws), r.ws);
     }
     const key = `${r.ws}/${r.alias}`;
-    let list = files.current.get(key);
-    if (!list) {
-      list = await listFiles(r.ws, r.alias).catch((e) => (e.status === 403 ? [] : Promise.reject(e)));
-      files.current.set(key, list);
-    }
     const out = [];
     if (r.level === "artifact") {
       const a = meta.current.get(key);
@@ -87,23 +80,23 @@ export default function Browser({ session }) {
         })));
       }
     }
-    // immediate children of r.path inside the artifact's (recursive) file listing
-    const prefix = r.path ? `${r.path}/` : "";
-    const dirs = new Map();
-    for (const f of list) {
-      if (!f.path.startsWith(prefix)) continue;
-      const rest = f.path.slice(prefix.length);
-      if (!rest) continue;
-      const slash = rest.indexOf("/");
-      if (slash >= 0) {
-        const d = rest.slice(0, slash);
-        const prev = dirs.get(d);
-        dirs.set(d, { size: (prev?.size || 0) + (f.size || 0), date: maxDate(prev?.date, f.last_modified) });
+    let listing = { entries: [], truncated: false };
+    try {
+      listing = await listDir(r.ws, r.alias, r.path ? `${r.path}/` : "");
+    } catch (e) {
+      if (e.status !== 403) throw e; // a listable-but-not-readable artifact: show children only
+    }
+    for (const f of listing.entries) {
+      if (f.type === "directory") {
+        out.push({ id: `${id}/${f.name}`, type: "folder", lazy: true });
       } else {
-        out.push({ id: `${id}/${rest}`, type: "file", size: f.size, date: new Date(f.last_modified), path: f.path });
+        out.push({ id: `${id}/${f.name}`, type: "file", size: f.size, date: new Date(f.last_modified), path: f.path });
       }
     }
-    for (const [d, info] of dirs) out.push({ id: `${id}/${d}`, type: "folder", lazy: true, size: info.size, date: info.date });
+    if (listing.truncated) {
+      setNotice(`${id.split("/").pop()}: showing the first ${MAX_FOLDER_ENTRIES.toLocaleString()} entries. ` +
+        "Use the API with ?delimiter=/&offset= to page through the rest (see API guide).");
+    }
     return out;
   }, [artifactEntries]);
 
@@ -173,19 +166,21 @@ export default function Browser({ session }) {
     <div className="browser">
       <div className="toolbar">
         <form onSubmit={addWorkspace}>
-          <input value={goto} onChange={(e) => setGoto(e.target.value)} placeholder="Open another workspace (e.g. bioimage-io)…" />
+          <label className="sr-only" htmlFor="goto-ws">Open a workspace by name</label>
+          <input id="goto-ws" value={goto} onChange={(e) => setGoto(e.target.value)} placeholder="Open a workspace by name, e.g. bioimage-io" />
           <button type="submit">Open</button>
         </form>
-        {error && <span className="error inline">{error}</span>}
+        {error && <span className="error inline" role="alert">{error}</span>}
+        {!error && notice && <span className="muted inline">{notice}</span>}
       </div>
       <div className="fm">
         <Willow fonts={false}>
           <Filemanager
-            key={workspaces.join("|")}
+            key={workspaces.join("|") + (wide ? ":w" : ":n")}
             data={rootData}
             init={init}
             readonly
-            preview
+            preview={wide}
             mode="table"
             icons={icon}
             extraInfo={extraInfo}

@@ -91,7 +91,20 @@ export async function listChildren(ws, alias) {
 }
 
 export const readArtifact = (ws, alias) => api(`/artifacts/${enc(ws)}/${enc(alias)}?silent=true`);
-export const listFiles = (ws, alias) => api(`/files/${enc(ws)}/${enc(alias)}?limit=10000`);
+// One folder level of an artifact (server-side delimiter listing, paged 1000 at a time), so a
+// folder with 100k files never requires listing the whole artifact.
+export const MAX_FOLDER_ENTRIES = 20000;
+export async function listDir(ws, alias, prefix = "") {
+  const out = [];
+  for (let offset = 0; offset < MAX_FOLDER_ENTRIES; offset += 1000) {
+    const q = new URLSearchParams({ delimiter: "/", limit: "1000", offset: String(offset) });
+    if (prefix) q.set("prefix", prefix);
+    const page = await api(`/files/${enc(ws)}/${enc(alias)}?${q}`);
+    out.push(...page);
+    if (page.length < 1000) return { entries: out, truncated: false };
+  }
+  return { entries: out, truncated: true };
+}
 
 export async function presign(ws, alias, path, expires = 3600) {
   const r = await api(`/artifacts/${enc(ws)}/${enc(alias)}/presigned-url`, {

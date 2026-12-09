@@ -3,44 +3,65 @@ import { clearSession, loadSession, setUnauthorizedHandler } from "./api.js";
 import Login from "./Login.jsx";
 import Browser from "./Browser.jsx";
 import AgentAccess from "./AgentAccess.jsx";
+import ConnectAgent from "./ConnectAgent.jsx";
 
 export default function App() {
   const [session, setSession] = useState(loadSession());
   const [tab, setTab] = useState(location.hash === "#agents" ? "agents" : "files");
+  const [expired, setExpired] = useState(false);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
       clearSession();
+      setExpired(true);
       setSession(null);
     });
   }, []);
 
   useEffect(() => {
-    history.replaceState(null, "", tab === "agents" ? "#agents" : location.pathname + location.search);
-  }, [tab]);
+    const onHash = () => setTab(location.hash === "#agents" ? "agents" : "files");
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
 
-  if (!session) return <Login onSignedIn={() => setSession(loadSession())} />;
+  function go(t) {
+    setTab(t);
+    history.replaceState(null, "", t === "agents" ? "#agents" : location.pathname + location.search);
+  }
+
+  if (!session) {
+    return (
+      <>
+        {expired && <p className="banner" role="status">Your session ended. Sign in again to continue.</p>}
+        <Login onSignedIn={() => { setExpired(false); setSession(loadSession()); }} />
+      </>
+    );
+  }
 
   const u = session.user || {};
   return (
     <div className="app">
-      <header>
-        <div className="brand small">
-          <span className="logo">◆</span>
-          <b>AICell Artifacts</b>
-        </div>
-        <nav>
-          <button className={tab === "files" ? "tab active" : "tab"} onClick={() => setTab("files")}>Files</button>
-          <button className={tab === "agents" ? "tab active" : "tab"} onClick={() => setTab("agents")}>Agent access</button>
-          <a className="tab" href="/SKILL.md" target="_blank" rel="noopener">API guide</a>
+      <header className="topbar">
+        <span className="wordmark">AICell Artifacts</span>
+        <nav aria-label="Sections">
+          <button className="tab" aria-current={tab === "files" ? "page" : undefined} onClick={() => go("files")}>Files</button>
+          <button className="tab" aria-current={tab === "agents" ? "page" : undefined} onClick={() => go("agents")}>Agent access</button>
+          <a className="tab wide-only" href="/SKILL.md" target="_blank" rel="noopener">API guide</a>
         </nav>
         <div className="who">
-          <span title={u.user_id}>{(u.orgs || []).includes("aicell-lab") ? "aicell-lab · " : ""}{shortId(u.user_id)}</span>
+          <span title={`Signed in as ${u.user_id}`}>{(u.orgs || []).includes("aicell-lab") ? "aicell-lab" : shortId(u.user_id)}</span>
           <button className="link" onClick={() => { clearSession(); setSession(null); }}>Sign out</button>
         </div>
       </header>
-      <main>
-        {tab === "files" ? <Browser session={session} /> : <AgentAccess session={session} />}
+      <main className="content">
+        {tab === "files" ? (
+          <>
+            <ConnectAgent session={session} onCustomize={() => go("agents")} />
+            <Browser session={session} />
+          </>
+        ) : (
+          <AgentAccess session={session} />
+        )}
       </main>
     </div>
   );
