@@ -88,6 +88,7 @@ UPLOAD_QUEUE_TIMEOUT = 30.0
 def create_router(controller: ArtifactController, vector_engine: PgVectorSearchEngine = None, *, config: dict = None) -> APIRouter:
     router = APIRouter()
     upload_slots = asyncio.Semaphore(int(os.environ.get("MAX_CONCURRENT_UPLOADS", "4")))
+    router.upload_slots = upload_slots  # shared with the hypha-compatible router
 
     # ── Auth endpoints ────────────────────────────────────────────────────
 
@@ -259,16 +260,18 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         order_by: Optional[str] = None,
         stage: Optional[str] = None,
         scope: Optional[str] = None,
+        pagination: bool = False,
         user_info: Optional[UserInfo] = Depends(get_optional_user),
     ):
-        """List artifacts in a workspace."""
+        """List artifacts in a workspace. stage: false (default, committed) / true / all;
+        order_by: field with optional < (asc) or > (desc); pagination=true → {items,total,…}."""
         kw_list = _parse_keywords(keywords)
         filters_dict = _parse_filters(filters)
         return await controller.list(
             user_info, workspace,
             parent_id=parent_id, keywords=kw_list, filters=filters_dict,
             offset=offset, limit=limit, order_by=order_by, stage=stage,
-            scope=scope,
+            scope=scope, pagination=pagination,
         )
 
 
@@ -340,6 +343,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
                 secrets=body.get("secrets"),
                 type=body.get("type"),
                 stage=body.get("stage", False),
+                version=body.get("version"),
             )
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e))
@@ -428,6 +432,16 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             raise HTTPException(status_code=403, detail=str(e))
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
+
+    @router.post("/artifacts/{workspace}/{alias}/reset-stats")
+    async def reset_stats(
+        workspace: str,
+        alias: str,
+        user_info: UserInfo = Depends(get_current_user),
+    ):
+        """Reset download/view counters (owner/admin only)."""
+        await controller.reset_stats(user_info, f"{workspace}/{alias}", workspace)
+        return {"status": "ok"}
 
     @router.post("/artifacts/{workspace}/{alias}/discard")
     async def discard_changes(
@@ -885,16 +899,17 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         limit: int = 100,
         order_by: Optional[str] = None,
         stage: Optional[str] = None,
+        pagination: bool = False,
         user_info: Optional[UserInfo] = Depends(get_optional_user),
     ):
-        """List child artifacts of a collection."""
+        """List child artifacts of a collection (same stage/order_by/pagination as listing)."""
         kw_list = _parse_keywords(keywords)
         filters_dict = _parse_filters(filters)
         try:
             return await controller.list_children(
                 user_info, f"{workspace}/{alias}", workspace,
                 keywords=kw_list, filters=filters_dict,
-                offset=offset, limit=limit, order_by=order_by, stage=stage,
+                offset=offset, limit=limit, order_by=order_by, stage=stage, pagination=pagination,
             )
         except KeyError as e:
             raise HTTPException(status_code=404, detail=str(e))
@@ -950,6 +965,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
                 body["file_path"],
                 method=body.get("method", "get_object"),
                 expires_in=body.get("expires_in", 3600),
+                version=body.get("version"),
             )
             return {"url": url}
         except KeyError as e:
@@ -1068,6 +1084,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
         offset: int = 0,
         limit: int = 100,
         order_by: Optional[str] = None,
+        pagination: bool = False,
         user_info: Optional[UserInfo] = Depends(get_optional_user),
     ):
         """Search artifacts across workspaces. Scope auto-filtered by token.
@@ -1082,7 +1099,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             filters["scope"] = scope
         return await controller.search(
             user_info, keywords=kw_list, filters=filters or None,
-            offset=offset, limit=limit, order_by=order_by,
+            offset=offset, limit=limit, order_by=order_by, pagination=pagination,
         )
 
     @router.post("/search")
@@ -1100,6 +1117,7 @@ def create_router(controller: ArtifactController, vector_engine: PgVectorSearchE
             offset=body.get("offset", 0),
             limit=body.get("limit", 100),
             order_by=body.get("order_by"),
+            pagination=bool(body.get("pagination", False)),
         )
 
     # ── Vector endpoints ─────────────────────────────────────────────────

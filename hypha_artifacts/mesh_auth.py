@@ -69,6 +69,10 @@ class MeshAccessConfig:
     service_id: str = "hypha-artifacts"
     allowed_orgs: List[str] = field(default_factory=list)
     allowed_users: List[str] = field(default_factory=list)
+    # Public deployments (e.g. a bioimage.io-style community): admit ANY signed-in mesh user.
+    # They get no workspace grants beyond their own personal workspace; collections decide
+    # access through their own config.permissions ("@": "r+", "*": "r", …).
+    allow_any_user: bool = False
     require_service_scope: bool = False
     cache_ttl: float = 60.0
     timeout: float = 10.0
@@ -89,8 +93,8 @@ class MeshAccessConfig:
             for grants in table.values():
                 for perm in grants.values():
                     UserPermission(perm)
-        if not cfg.allowed_orgs and not cfg.allowed_users:
-            raise ValueError("Mesh access config admits nobody: set allowed_orgs and/or allowed_users")
+        if not cfg.allowed_orgs and not cfg.allowed_users and not cfg.allow_any_user:
+            raise ValueError("Mesh access config admits nobody: set allowed_orgs, allowed_users or allow_any_user")
         return cfg
 
     @classmethod
@@ -236,7 +240,7 @@ class MeshAuthenticator:
         if user_id.startswith("guest:"):
             raise HTTPException(status_code=403, detail="Guest share-link tokens are not accepted")
         member_orgs = [o for o in orgs if o in cfg.allowed_orgs]
-        if not member_orgs and user_id not in cfg.allowed_users:
+        if not member_orgs and user_id not in cfg.allowed_users and not cfg.allow_any_user:
             raise HTTPException(status_code=403, detail="Not a member of an authorized organization")
 
         grants: Dict[str, UserPermission] = {}

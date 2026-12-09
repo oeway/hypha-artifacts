@@ -251,6 +251,12 @@ def create_app(
     router = create_router(controller, vector_engine)
     app.include_router(router)
 
+    # hypha-compatible URL shapes + artifact-manager methods (for apps migrating from hypha)
+    from hypha_artifacts.compat import create_compat_router
+    from hypha_artifacts.routes import _harden_download
+    app.include_router(create_compat_router(controller, harden=_harden_download,
+                                            upload_slots=router.upload_slots))
+
     def _base_url(request: Request) -> str:
         configured = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
         if configured:

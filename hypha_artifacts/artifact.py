@@ -67,8 +67,11 @@ MAX_ARTIFACT_ALIAS_LENGTH = 64  # same bound as hypha (applies to NEW aliases on
 _ALIAS_RE = re.compile(r"^[A-Za-z0-9_\-][A-Za-z0-9_.\-]*$")
 
 
-def _cap_org_grant(grant: str) -> str:
+def _cap_org_grant(grant):
     """An org principal can never confer more than read-write (no admin/delete-all via org)."""
+    allowed = set(PERMISSION_MAP["rw"])
+    if isinstance(grant, (list, tuple)):
+        return [op for op in grant if op in allowed]
     return "rw" if grant in ("*", "rw+") else grant
 
 
@@ -92,36 +95,45 @@ def make_json_safe(data):
 
 # ─── Permission expansion (ported from hypha) ────────────────────────────────
 
+_R = ["read", "get_file", "list_files", "list", "search_vectors", "get_vector"]
+_RW = _R + ["put_file", "list_vectors", "add_vectors", "remove_vectors", "edit", "commit", "remove_file",
+            "set_secret", "set_download_weight", "discard_changes", "draft", "attach", "detach", "mutate",
+            "get_status"]
+# Same codes and meanings as hypha's artifact manager (plus our secret/download-weight ops), so
+# permissions already stored in the shared database keep their meaning.
 PERMISSION_MAP = {
     "n": [],
     "l": ["list"],
     "l+": ["list", "draft"],
-    "r": ["read", "get_file", "list_files", "list", "search_vectors", "get_vector"],
-    "r+": ["read", "get_file", "put_file", "list_files", "list", "search_vectors",
-            "get_vector", "draft", "attach"],
-    "rw": ["read", "get_file", "put_file", "list_files", "list", "search_vectors",
-            "get_vector", "add_vectors", "remove_vectors", "edit", "commit",
-            "remove_file", "set_secret", "set_download_weight", "discard_changes",
-            "draft", "attach", "mutate"],
-    "rw+": ["read", "get_file", "put_file", "list_files", "list", "search_vectors",
-             "get_vector", "add_vectors", "remove_vectors", "edit", "commit",
-             "remove_file", "set_secret", "set_download_weight", "discard_changes",
-             "draft", "attach", "mutate"],
-    "*": ["read", "get_file", "put_file", "list_files", "list", "search_vectors",
-           "get_vector", "add_vectors", "remove_vectors", "edit", "commit",
-           "remove_file", "set_secret", "get_secret", "set_download_weight",
-           "discard_changes", "delete", "reset_stats", "publish",
-           "draft", "attach", "mutate", "detach"],
+    "lv": ["list", "list_vectors"],
+    "lv+": ["list", "list_vectors", "draft", "attach", "add_vectors"],
+    "lf": ["list", "list_files"],
+    "lf+": ["list", "list_files", "draft", "attach", "put_file"],
+    "r": list(_R),
+    "r+": _R + ["put_file", "draft", "attach", "add_vectors"],
+    "rw": list(_RW),
+    # rd+: may edit/stage a draft but NOT commit (bioimage.io contributors)
+    "rd+": [op for op in _RW if op not in ("commit", "attach", "detach", "mutate", "set_secret")],
+    "rw+": list(_RW),
+    "*": _RW + ["get_secret", "delete", "reset_stats", "publish", "create"],
 }
+KNOWN_OPERATIONS = frozenset(op for ops in PERMISSION_MAP.values() for op in ops)
 
 
-def expand_permission(perm: str) -> List[str]:
-    """Expand a permission code into list of allowed operations."""
+def expand_permission(perm) -> List[str]:
+    """Permission code or explicit operation list → allowed operations (hypha semantics).
+
+    Unknown codes grant NOTHING (they used to grant an operation of the same name). Explicit
+    lists and composites like "draft+attach" are honoured for known operation names only.
+    """
     if isinstance(perm, str):
-        # Handle composite permissions like "draft+attach+commit"
-        if "+" in perm and perm not in PERMISSION_MAP:
-            return perm.split("+")
-        return PERMISSION_MAP.get(perm, [perm])
+        if perm in PERMISSION_MAP:
+            return PERMISSION_MAP[perm]
+        if "+" in perm:
+            return [op for op in perm.split("+") if op in KNOWN_OPERATIONS]
+        return []
+    if isinstance(perm, (list, tuple)):
+        return [op for op in perm if isinstance(op, str) and op in KNOWN_OPERATIONS]
     return []
 
 
@@ -191,6 +203,48 @@ def validate_git_path(path) -> str:
     if any(seg in (".git",) for seg in path.split("/")):
         raise ValueError("Invalid file path: '.git' is reserved")
     return path
+
+
+def _check_weight(w) -> float:
+    try:
+        w = float(w)
+    except (TypeError, ValueError):
+        raise ValueError("download_weight must be a number")
+    if not (0 <= w <= 1e6):
+        raise ValueError("download_weight must be between 0 and 1e6")
+    return w
+
+
+_ORDER_FIELDS = {"created_at", "last_modified", "download_count", "view_count", "alias", "type"}
+
+
+def _order_clause(order_by: Optional[str]):
+    """hypha order_by: "<field>[<|>]" (">" or no suffix = descending, "<" = ascending).
+    Always adds a unique tie-breaker so offset pages are stable (created_at is in seconds)."""
+    field, desc = "created_at", True
+    if order_by:
+        ob = str(order_by).strip()
+        if ob.endswith("<"):
+            field, desc = ob[:-1], False
+        elif ob.endswith(">"):
+            field, desc = ob[:-1], True
+        else:
+            field = ob
+        if field not in _ORDER_FIELDS:
+            raise ValueError(f"order_by must be one of {sorted(_ORDER_FIELDS)} with optional < or >")
+    col = getattr(ArtifactModel, field)
+    return (col.desc() if desc else col.asc(), ArtifactModel.id.desc() if desc else ArtifactModel.id.asc())
+
+
+def _norm_stage(stage) -> str:
+    """hypha's stage argument → "committed" | "stage" | "all"."""
+    if stage is None or stage is False or str(stage).lower() in ("false", "0", ""):
+        return "committed"
+    if stage is True or str(stage).lower() in ("true", "1", "stage"):
+        return "stage"
+    if str(stage).lower() == "all":
+        return "all"
+    raise ValueError("stage must be true, false or 'all'")
 
 
 def _encode_cursor(start_after: str) -> str:
@@ -384,7 +438,8 @@ class ArtifactController:
         return bool(artifact.versions) and isinstance(staging, dict) and staging.get("_intent") != "new_version"
 
     async def _staged_write_index(self, artifact, parent, file_path: str, record: bool = True,
-                                  size: Optional[int] = None, backup: bool = True) -> int:
+                                  size: Optional[int] = None, backup: bool = True,
+                                  download_weight: Optional[float] = None) -> int:
         """Version index for a write; for staged artifacts records the file in staging and,
         for in-place edits, backs up the committed bytes first (so discard can restore)."""
         if not artifact.staging:
@@ -395,6 +450,8 @@ class ArtifactController:
             entry = {"path": file_path}
             if size is not None:
                 entry["size"] = size
+            if download_weight is not None:
+                entry["download_weight"] = _check_weight(download_weight)
             files.append(entry)
             staging["files"] = files
             artifact.staging = staging
@@ -414,6 +471,17 @@ class ArtifactController:
             bad = sorted(k for k in secrets if str(k).upper().startswith("S3_"))
             if bad:
                 raise PermissionError(f"Only operators may set storage secrets: {bad}")
+
+    @staticmethod
+    async def _count_download(session, artifact, file_path: str):
+        """download_count += the file's download weight (1 when no weights are configured)."""
+        weights = (artifact.config or {}).get("download_weights") or {}
+        weight = weights.get(file_path, 0) or 0
+        increment = weight if weight > 0 else (1 if not weights else 0)
+        if increment > 0:
+            await session.execute(
+                update(ArtifactModel).where(ArtifactModel.id == artifact.id)
+                .values(download_count=ArtifactModel.download_count + increment))
 
     async def _require_file(self, artifact, parent, version_index: int, file_path: str):
         """KeyError (-> 404) unless the file exists in that version."""
@@ -706,12 +774,49 @@ class ArtifactController:
                 else:
                     conditions.append(col == _num(value))
 
+    async def alias_of(self, internal_id: str) -> Optional[tuple]:
+        """(workspace, alias) of an artifact by internal id, or None. Callers must still
+        permission-check the artifact before revealing anything about it."""
+        session = await self._get_session()
+        try:
+            async with session.begin():
+                row = (await session.execute(
+                    select(ArtifactModel.workspace, ArtifactModel.alias).where(ArtifactModel.id == internal_id)
+                )).first()
+        finally:
+            await session.close()
+        return (row[0], row[1]) if row else None
+
     def _resolve_artifact_id(self, artifact_id: str, workspace: str) -> str:
         if "/" in artifact_id:
             return artifact_id
         return f"{workspace}/{artifact_id}"
 
     # ── CREATE ────────────────────────────────────────────────────────────
+
+    async def _unique_alias_from_template(self, session, workspace, pattern, id_parts, extra, rounds=10):
+        import random
+        names = re.findall(r"\{(\w+)\}", pattern)
+        parts = {**id_parts, **extra}
+        for _ in range(rounds):
+            candidates = set()
+            for _ in range(10):
+                a = pattern
+                for n in names:
+                    v = parts.get(n)
+                    # an unknown placeholder gets a short random token (a full uuid per
+                    # placeholder would overflow the alias length limit)
+                    v = random.choice(v) if isinstance(v, list) and v else (str(v) if v not in (None, [], "") else uuid.uuid4().hex[:8])
+                    a = a.replace("{" + n + "}", v)
+                candidates.add(a)
+            taken = set((await session.execute(
+                select(ArtifactModel.alias).where(and_(ArtifactModel.workspace == workspace,
+                                                       ArtifactModel.alias.in_(list(candidates))))
+            )).scalars().all())
+            free = sorted(candidates - taken)
+            if free:
+                return random.choice(free)
+        raise ValueError("Could not generate a unique alias from the pattern; add more id_parts")
 
     async def create(
         self,
@@ -759,7 +864,14 @@ class ArtifactController:
                     if not user_info.check_permission(workspace, UserPermission.read_write):
                         raise PermissionError(f"No write permission in workspace '{workspace}'.")
 
-                # Alias generation
+                # Alias generation (hypha-compatible templates: "{animal_adjective}-{animal}",
+                # "{uuid}", … filled from the parent's config.id_parts + uuid/timestamp/user_id)
+                if alias is not None and "{" in alias and "}" in alias:
+                    id_parts = dict((parent_artifact.config or {}).get("id_parts", {})) if parent_artifact else {}
+                    alias = await self._unique_alias_from_template(
+                        session, workspace, alias, id_parts,
+                        {"uuid": str(uuid.uuid7()), "timestamp": str(int(time.time())), "user_id": user_info.id},
+                    )
                 if alias is None:
                     alias = f"artifact-{str(uuid.uuid7())[:8]}"
                 elif alias in ("-", "~", "_"):
@@ -976,9 +1088,19 @@ class ArtifactController:
         secrets: Optional[Dict[str, str]] = None,
         type: Optional[str] = None,
         stage: bool = False,
+        version: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Edit an artifact's metadata."""
+        """Edit an artifact's metadata.
+
+        version="new" (hypha semantics): open a NEW-VERSION stage — files uploaded next go into
+        a fresh version folder and commit appends a version. version="stage" == stage=True.
+        """
         self._guard_storage_secrets(user_info, secrets)
+        new_version = version == "new"
+        if version in ("new", "stage"):
+            stage = True
+        elif version not in (None, "", "latest"):
+            raise ValueError("edit() accepts version='new' or 'stage' only")
         artifact_id = self._resolve_artifact_id(artifact_id, workspace)
         session = await self._get_session()
         try:
@@ -1006,7 +1128,13 @@ class ArtifactController:
                         staging["secrets"] = make_json_safe(secrets)
                     if type:
                         staging["type"] = type
-                    if "_intent" not in staging:
+                    if new_version:
+                        if staging.get("_intent") == "edit_version" and any(
+                                not f.get("_remove") for f in staging.get("files", [])):
+                            raise ValueError("An in-place edit with uploaded files is already staged; "
+                                             "commit or discard it before starting a new version")
+                        staging["_intent"] = "new_version"
+                    elif "_intent" not in staging:
                         staging["_intent"] = "edit_version"
                     artifact.staging = staging
                     flag_modified(artifact, "staging")
@@ -1104,6 +1232,17 @@ class ArtifactController:
                             await s3.remove_file(artifact.workspace, artifact.id, idx, f["path"])
                             artifact.file_count = max(0, (artifact.file_count or 0) - 1)
 
+                # Download weights recorded on staged uploads become config.download_weights
+                # (hypha semantics: only positive weights are kept).
+                weights = {f["path"]: f["download_weight"] for f in staging.get("files", [])
+                           if isinstance(f, dict) and not f.get("_remove") and f.get("path")
+                           and (f.get("download_weight") or 0) > 0}
+                if weights:
+                    cfg = dict(artifact.config or {})
+                    cfg["download_weights"] = {**(cfg.get("download_weights") or {}), **weights}
+                    artifact.config = cfg
+                    flag_modified(artifact, "config")
+
                 artifact.versions = versions
                 flag_modified(artifact, "versions")
                 if intent != "new_version":
@@ -1191,8 +1330,10 @@ class ArtifactController:
         order_by: Optional[str] = None,
         stage: Optional[str] = None,
         scope: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
-        """List artifacts in a workspace (only those the caller may see)."""
+        pagination: bool = False,
+    ):
+        """List artifacts in a workspace (only those the caller may see).
+        pagination=True returns {items, total, offset, limit} (hypha format)."""
         user_info = user_info or anonymous_user()
         limit = max(0, min(int(limit), self.MAX_LIST_LIMIT))
         offset = max(0, int(offset))
@@ -1228,15 +1369,13 @@ class ArtifactController:
                     if drafts is not None:
                         conditions.append(drafts)
 
-                if stage == "true":
-                    conditions.append(ArtifactModel.staging.isnot(None))
-                elif stage == "false" or stage is None:
-                    conditions.append(
-                        or_(
-                            ArtifactModel.staging.is_(None),
-                            ArtifactModel.manifest.isnot(None),
-                        )
-                    )
+                # hypha semantics: stage false/None = committed (published) artifacts only,
+                # true/"stage" = artifacts with staged changes, "all" = both
+                st = _norm_stage(stage)
+                if st == "stage":
+                    conditions.append(text("artifacts.staging IS NOT NULL AND artifacts.staging::text <> 'null'"))
+                elif st == "committed":
+                    conditions.append(text("COALESCE(json_array_length(artifacts.versions), 0) > 0"))
 
                 if keywords:
                     for kw in keywords:
@@ -1250,22 +1389,17 @@ class ArtifactController:
 
                 self._apply_filters(conditions, filters)
 
-                query = select(ArtifactModel).where(and_(*conditions))
-
-                if order_by == "last_modified":
-                    query = query.order_by(ArtifactModel.last_modified.desc())
-                elif order_by == "download_count":
-                    query = query.order_by(ArtifactModel.download_count.desc())
-                elif order_by == "view_count":
-                    query = query.order_by(ArtifactModel.view_count.desc())
-                else:
-                    query = query.order_by(ArtifactModel.created_at.desc())
-
+                query = select(ArtifactModel).where(and_(*conditions)).order_by(*_order_clause(order_by))
                 query = query.offset(offset).limit(limit)
                 result = await session.execute(query)
                 artifacts = result.scalars().all()
-
-                return [self._generate_artifact_data(a, viewer=user_info) for a in artifacts]
+                items = [self._generate_artifact_data(a, viewer=user_info) for a in artifacts]
+                if not pagination:
+                    return items
+                total = (await session.execute(
+                    select(func.count()).select_from(ArtifactModel).where(and_(*conditions))
+                )).scalar_one()
+                return {"items": items, "total": total, "offset": offset, "limit": limit}
         finally:
             await session.close()
 
@@ -1280,7 +1414,8 @@ class ArtifactController:
         offset: int = 0,
         limit: int = 100,
         order_by: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
+        pagination: bool = False,
+    ):
         """Search artifacts across workspaces (only those the caller may see)."""
         user_info = user_info or anonymous_user()
         limit = max(0, min(int(limit), self.MAX_LIST_LIMIT))
@@ -1308,22 +1443,17 @@ class ArtifactController:
 
                 self._apply_filters(conditions, filters)
 
-                query = select(ArtifactModel).where(and_(*conditions))
-
-                if order_by == "last_modified":
-                    query = query.order_by(ArtifactModel.last_modified.desc())
-                elif order_by == "download_count":
-                    query = query.order_by(ArtifactModel.download_count.desc())
-                elif order_by == "view_count":
-                    query = query.order_by(ArtifactModel.view_count.desc())
-                else:
-                    query = query.order_by(ArtifactModel.created_at.desc())
-
+                query = select(ArtifactModel).where(and_(*conditions)).order_by(*_order_clause(order_by))
                 query = query.offset(offset).limit(limit)
                 result = await session.execute(query)
                 artifacts = result.scalars().all()
-
-                return [self._generate_artifact_data(a, viewer=user_info) for a in artifacts]
+                items = [self._generate_artifact_data(a, viewer=user_info) for a in artifacts]
+                if not pagination:
+                    return items
+                total = (await session.execute(
+                    select(func.count()).select_from(ArtifactModel).where(and_(*conditions))
+                )).scalar_one()
+                return {"items": items, "total": total, "offset": offset, "limit": limit}
         finally:
             await session.close()
 
@@ -1338,6 +1468,7 @@ class ArtifactController:
         data: bytes,
         *,
         stage: bool = False,
+        download_weight: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Upload a file to an artifact.
 
@@ -1361,7 +1492,8 @@ class ArtifactController:
                     for f in (convert_legacy_staging(artifact.staging) or {}).get("files", []))
                 inplace = bool(artifact.staging) and self._is_inplace_staging(artifact)
                 version_index = await self._staged_write_index(
-                    artifact, parent, file_path, size=len(data), backup=False)
+                    artifact, parent, file_path, size=len(data), backup=False,
+                    download_weight=download_weight)
                 session.add(artifact)
         finally:
             await session.close()
@@ -1446,26 +1578,8 @@ class ArtifactController:
 
                 version_index = get_version_index(artifact, version)
 
-                # Increment download count using download weights
                 if not silent:
-                    download_weights = {}
-                    if artifact.config and "download_weights" in artifact.config:
-                        download_weights = artifact.config.get("download_weights", {})
-
-                    weight = download_weights.get(file_path, 0)
-                    if weight > 0:
-                        increment = weight
-                    else:
-                        # Default: increment by 1 if no weights configured
-                        increment = 1 if not download_weights else 0
-
-                    if increment > 0:
-                        stmt = (
-                            update(ArtifactModel)
-                            .where(ArtifactModel.id == artifact.id)
-                            .values(download_count=ArtifactModel.download_count + increment)
-                        )
-                        await session.execute(stmt)
+                    await self._count_download(session, artifact, file_path)
 
         finally:
             await session.close()
@@ -1678,8 +1792,12 @@ class ArtifactController:
         *,
         method: str = "get_object",
         expires_in: int = 3600,
+        version: Optional[str] = None,
+        download_weight: Optional[float] = None,
+        count_download: bool = False,
     ) -> str:
-        """Generate a presigned URL for direct S3 access.
+        """Generate a presigned URL for direct S3 access (GET may name a ``version``;
+        "stage" needs edit rights).
 
         Only GET (download) and PUT (upload) are signed — never delete/ACL/other S3 verbs.
         PUT follows put_file: it targets the staged version and records the file in staging.
@@ -1697,10 +1815,15 @@ class ArtifactController:
                 self._check_permission_or_raise(artifact, parent, user_info, ops[method])
 
                 if method == "put_object":
-                    version_index = await self._staged_write_index(artifact, parent, file_path)
+                    version_index = await self._staged_write_index(artifact, parent, file_path,
+                                                                   download_weight=download_weight)
                     session.add(artifact)
                 else:
-                    version_index = get_version_index(artifact, None)
+                    if version == "stage":
+                        self._check_permission_or_raise(artifact, parent, user_info, "edit")
+                    version_index = get_version_index(artifact, version)
+                    if count_download:
+                        await self._count_download(session, artifact, file_path)
 
                 return await self._s3_for(artifact, parent).generate_presigned_url(
                     artifact.workspace, artifact.id, version_index,
@@ -1715,10 +1838,11 @@ class ArtifactController:
     MAX_PARTS = 10000
     MAX_URLS_PER_CALL = 1000
 
-    async def _multipart_ctx(self, user_info, artifact_id, workspace, file_path, *, start=False):
+    async def _multipart_ctx(self, user_info, artifact_id, workspace, file_path, *, start=False,
+                             download_weight=None, lookup=False):
         """Short transaction: permission + (on start) record the staged file. S3 work happens
-        after it is released."""
-        S3Controller._validate_file_path(file_path)
+        after it is released. ``lookup`` = no file yet (finding an upload by id)."""
+        S3Controller._validate_file_path(file_path, allow_empty=lookup)
         artifact_id = self._resolve_artifact_id(artifact_id, workspace)
         session = await self._get_session()
         try:
@@ -1727,7 +1851,8 @@ class ArtifactController:
                 self._check_permission_or_raise(artifact, parent, user_info, "put_file")
                 inplace = bool(artifact.staging) and self._is_inplace_staging(artifact)
                 if start:
-                    version_index = await self._staged_write_index(artifact, parent, file_path, backup=False)
+                    version_index = await self._staged_write_index(artifact, parent, file_path, backup=False,
+                                                                   download_weight=download_weight)
                     session.add(artifact)
                 else:
                     version_index = get_version_index(artifact, "stage" if artifact.staging else None)
@@ -1753,11 +1878,12 @@ class ArtifactController:
         size: Optional[int] = None,
         part_count: Optional[int] = None,
         expires_in: int = 3600,
+        download_weight: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Start a multipart upload. Returns upload_id, a recommended part_size for ``size``
         and, if ``part_count`` is given, the first batch of presigned part URLs."""
         artifact, parent, idx, inplace = await self._multipart_ctx(user_info, artifact_id, workspace, file_path,
-                                                                   start=True)
+                                                                   start=True, download_weight=download_weight)
         s3 = self._s3_for(artifact, parent)
         if inplace:
             await s3.backup_for_inplace_edit(artifact.workspace, artifact.id, idx, file_path)
@@ -1804,6 +1930,18 @@ class ArtifactController:
         artifact, parent, idx, _ = await self._multipart_ctx(user_info, artifact_id, workspace, file_path)
         return await self._part_urls(self._s3_for(artifact, parent), artifact, idx, file_path, upload_id,
                                      part_numbers, expires_in)
+
+    async def find_multipart_path(self, user_info, artifact_id, workspace, upload_id) -> str:
+        """The file path of an in-progress multipart upload of this artifact (hypha's
+        complete call names only the upload id). KeyError if there is no such upload."""
+        if not isinstance(upload_id, str) or not upload_id or len(upload_id) > 1024:
+            raise ValueError("upload_id is required")
+        artifact, parent, idx, _ = await self._multipart_ctx(user_info, artifact_id, workspace, "", lookup=True)
+        path = await self._s3_for(artifact, parent).find_multipart_path(
+            artifact.workspace, artifact.id, idx, upload_id)
+        if path is None:
+            raise KeyError("No such multipart upload for this artifact")
+        return path
 
     async def list_multipart_parts(self, user_info, artifact_id, workspace, file_path, upload_id) -> list:
         artifact, parent, idx, _ = await self._multipart_ctx(user_info, artifact_id, workspace, file_path)
@@ -2001,6 +2139,7 @@ class ArtifactController:
         limit: int = 100,
         order_by: str = None,
         stage: str = None,
+        pagination: bool = False,
     ):
         """List child artifacts of a collection."""
         artifact_id = self._resolve_artifact_id(artifact_id, workspace)
@@ -2010,7 +2149,7 @@ class ArtifactController:
             async with session.begin():
                 await self._get_artifact(session, artifact_id)
         except KeyError:
-            return []
+            return {"items": [], "total": 0, "offset": offset, "limit": limit} if pagination else []
         finally:
             await session.close()
         return await self.list(
@@ -2022,6 +2161,7 @@ class ArtifactController:
             limit=limit,
             order_by=order_by,
             stage=stage,
+            pagination=pagination,
         )
 
     async def create_zip_stream(

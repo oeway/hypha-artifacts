@@ -619,6 +619,16 @@ class S3Controller:
                           for p in page.get("Parts", [])]
         return parts
 
+    async def find_multipart_path(self, workspace, artifact_id, version_index, upload_id) -> Optional[str]:
+        root = self._make_key(workspace, artifact_id, version_index, "")
+        async with self._get_client() as client:
+            paginator = client.get_paginator("list_multipart_uploads")
+            async for page in paginator.paginate(Bucket=self.config.bucket, Prefix=root):
+                for u in page.get("Uploads", []) or []:
+                    if u.get("UploadId") == upload_id and u.get("Key", "").startswith(root):
+                        return u["Key"][len(root):]
+        return None
+
     async def abort_multipart_upload(self, workspace, artifact_id, version_index, file_path, upload_id):
         key = self._make_key(workspace, artifact_id, version_index, file_path)
         async with self._get_client() as client:

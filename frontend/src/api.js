@@ -73,7 +73,7 @@ export const loginPoll = () => api("/ui/login/poll", { method: "POST", body: {},
 export async function listArtifacts(ws) {
   const out = [];
   for (let offset = 0; offset < 20000; offset += 1000) {
-    const page = await api(`/artifacts/${enc(ws)}?limit=1000&offset=${offset}&order_by=last_modified`);
+    const page = await api(`/artifacts/${enc(ws)}?limit=1000&offset=${offset}&order_by=last_modified&stage=all`);
     out.push(...page);
     if (page.length < 1000) break;
   }
@@ -83,7 +83,7 @@ export async function listArtifacts(ws) {
 export async function listChildren(ws, alias) {
   const out = [];
   for (let offset = 0; offset < 20000; offset += 1000) {
-    const page = await api(`/artifacts/${enc(ws)}/${enc(alias)}/children?limit=1000&offset=${offset}`);
+    const page = await api(`/artifacts/${enc(ws)}/${enc(alias)}/children?limit=1000&offset=${offset}&stage=all`);
     out.push(...page);
     if (page.length < 1000) break;
   }

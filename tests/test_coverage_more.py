@@ -351,12 +351,14 @@ async def test_zip_special_create_zip_weight(client):
     assert r.status_code == 403
 
 
-async def test_reset_stats_not_routed(client):
+async def test_reset_stats_route(client):
     ws = "rs-ws"
     await _create(client, ws, "r")
-    for path in ("reset-stats", "reset_stats"):
-        r = await client.post(f"/artifacts/{ws}/r/{path}", json={}, headers=H)
-        assert r.status_code in (404, 405)
+    r = await client.post(f"/artifacts/{ws}/r/reset-stats", json={}, headers=H)
+    assert r.status_code == 200, r.text
+    assert (await client.get(f"/artifacts/{ws}/r", headers=H)).json()["download_count"] == 0
+    r = await client.post(f"/artifacts/{ws}/r/reset-stats", json={})
+    assert r.status_code == 401
 
 
 # ── Error handlers ───────────────────────────────────────────────────────

@@ -361,6 +361,17 @@ endpoints: upload to the git stage (`PUT …/git/files/<path>?branch=main`), `PO
 (`POST …/git/prs` `{{"title","source_branch","target_branch"}}`, reviews, merge) and
 `POST …/git/diff` `{{"base","head"}}`.
 
+### Apps written for hypha's artifact manager
+
+The hypha URL shapes and `artifact-manager` methods work here unchanged, over plain HTTP:
+`GET {b}/<ws>/artifacts/<alias>` (and `/children?pagination=true`, `/files/`, `/files/<path>`,
+`/create-zip-file` under it), `POST {b}/<ws>/artifacts/<alias>/create-multipart-upload?path=&part_count=`
+then `POST {b}/<ws>/artifacts/<alias>/complete-multipart-upload`,
+and `POST {b}/public/services/artifact-manager/<method>` with the method's keyword arguments as a
+JSON object (e.g. `create`, `edit`, `commit`, `put_file` → presigned PUT URL,
+`put_file_start_multipart` → `{{upload_id, parts}}`, `list_files` with `dir_path`). Not available:
+git smart-HTTP push and Zenodo publishing.
+
 ## 4. Errors and limits
 
 | Status | Meaning |
